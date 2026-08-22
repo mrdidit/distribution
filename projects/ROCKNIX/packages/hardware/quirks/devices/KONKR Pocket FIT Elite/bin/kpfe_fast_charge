@@ -1,0 +1,163 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Manual, non-persistent opt-in for experimental KPFE dual-HL7139 charging.
+
+set -eu
+
+BATTERY=${BATTERY:-/sys/class/power_supply/battery}
+USB=${USB:-/sys/class/power_supply/qcom-battmgr-usb}
+MASTER=${MASTER:-/sys/class/power_supply/hl7139_master}
+SLAVE=${SLAVE:-/sys/class/power_supply/hl7139_slave}
+COORDINATOR=${COORDINATOR:-}
+
+usage() {
+  echo "Usage:"
+  echo "  kpfe_fast_charge status"
+  echo "  kpfe_fast_charge disable"
+  echo "  kpfe_fast_charge enable slow --acknowledge-experimental-risk"
+  echo "  kpfe_fast_charge enable fast --acknowledge-experimental-risk"
+}
+
+find_coordinator() {
+  for path in /sys/bus/platform/drivers/kpfe-charger/*; do
+    [ -f "${path}/enabled" ] || continue
+    [ -f "${path}/profile" ] || continue
+    echo "${path}"
+    return 0
+  done
+
+  return 1
+}
+
+read_value() {
+  cat "${1}" 2>/dev/null
+}
+
+show_status() {
+  echo "enabled=$(read_value "${COORDINATOR}/enabled")"
+  echo "profile=$(read_value "${COORDINATOR}/profile")"
+  echo "state=$(read_value "${COORDINATOR}/state")"
+  echo "last_error=$(read_value "${COORDINATOR}/last_error")"
+  echo "last_end_reason=$(read_value "${COORDINATOR}/last_end_reason")"
+  echo "requested_voltage_uv=$(read_value "${COORDINATOR}/requested_voltage_uv")"
+  echo "usb_online=$(read_value "${USB}/online")"
+  echo "usb_type=$(read_value "${USB}/usb_type")"
+  echo "charge_behaviour=$(read_value "${BATTERY}/charge_behaviour")"
+  echo "master_online=$(read_value "${MASTER}/online")"
+  echo "master_health=$(read_value "${MASTER}/health")"
+  echo "slave_online=$(read_value "${SLAVE}/online")"
+  echo "slave_health=$(read_value "${SLAVE}/health")"
+}
+
+if [ -z "${COORDINATOR}" ]; then
+  COORDINATOR=$(find_coordinator) || {
+    echo "KPFE experimental fast-charge coordinator is unavailable" >&2
+    exit 1
+  }
+fi
+
+case ${1:-} in
+  status)
+    show_status
+  ;;
+  disable)
+    [ "$(id -u)" = 0 ] || {
+      echo "Disabling experimental fast charging requires root" >&2
+      exit 1
+    }
+    echo 0 >"${COORDINATOR}/enabled"
+    [ "$(read_value "${COORDINATOR}/enabled")" = 0 ] || {
+      echo "Coordinator did not report disabled" >&2
+      exit 1
+    }
+    [ "$(read_value "${COORDINATOR}/profile")" = normal ] || {
+      echo "Coordinator did not clear the manual profile" >&2
+      exit 1
+    }
+    echo "Experimental dual-pump charging disabled; normal Qualcomm charging restored"
+    show_status
+  ;;
+  enable)
+    [ "$(id -u)" = 0 ] || {
+      echo "Enabling experimental fast charging requires root" >&2
+      exit 1
+    }
+    case ${2:-} in
+      slow|fast) profile=${2} ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    [ "${3:-}" = "--acknowledge-experimental-risk" ] || {
+      echo "Refusing to enable without the experimental-risk acknowledgement" >&2
+      usage >&2
+      exit 2
+    }
+    [ -z "${4:-}" ] || {
+      usage >&2
+      exit 2
+    }
+
+    [ "$(read_value "${USB}/online")" = 1 ] || {
+      echo "Connect a compatible charger before manually enabling" >&2
+      exit 1
+    }
+    grep -q '\[PD_PPS\]' "${USB}/usb_type" || {
+      echo "Connected input is not PD-PPS" >&2
+      exit 1
+    }
+    case $(read_value "${BATTERY}/charge_behaviour") in
+      *"[auto]"*) ;;
+      *) echo "Battery charge behaviour must be auto" >&2; exit 1 ;;
+    esac
+    [ "$(read_value "${MASTER}/health")" = Good ] || {
+      echo "Master HL7139 health is not Good" >&2
+      exit 1
+    }
+    [ "$(read_value "${SLAVE}/health")" = Good ] || {
+      echo "Slave HL7139 health is not Good" >&2
+      exit 1
+    }
+
+    # Explicit disable first establishes a known rollback state after any
+    # previously latched error. Profile selection is accepted only while this
+    # same cable is online and both pumps remain off.
+    echo 0 >"${COORDINATOR}/enabled"
+    [ "$(read_value "${COORDINATOR}/profile")" = normal ] || {
+      echo "Coordinator did not return to the normal profile" >&2
+      exit 1
+    }
+    if ! echo "${profile}" >"${COORDINATOR}/profile"; then
+      echo "Coordinator refused ${profile}; the current connection is not eligible" >&2
+      show_status >&2
+      exit 1
+    fi
+    [ "$(read_value "${COORDINATOR}/profile")" = "${profile}" ] || {
+      echo "Coordinator did not retain the ${profile} selection" >&2
+      show_status >&2
+      exit 1
+    }
+    if ! echo 1 >"${COORDINATOR}/enabled"; then
+      echo "Coordinator refused the manual ${profile} enable" >&2
+      show_status >&2
+      exit 1
+    fi
+    [ "$(read_value "${COORDINATOR}/enabled")" = 1 ] || {
+      echo "Coordinator refused the manual enable" >&2
+      show_status >&2
+      exit 1
+    }
+    [ "$(read_value "${COORDINATOR}/profile")" = "${profile}" ] || {
+      echo "Coordinator cleared the ${profile} profile during enable" >&2
+      show_status >&2
+      exit 1
+    }
+
+    echo "Experimental dual-pump ${profile} charging manually enabled"
+    echo "It will return to Normal on unplug, suspend, reboot, endpoint, or fault."
+    show_status
+  ;;
+  *)
+    usage >&2
+    exit 2
+  ;;
+esac
