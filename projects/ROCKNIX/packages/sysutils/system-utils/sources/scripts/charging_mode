@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ROCKNIX (https://github.com/ROCKNIX)
+
+# Redirect to a device or platform implementation when charging-mode controls
+# are available.
+
+if [ -z "${QUIRK_DEVICE}" ] || [ -z "${HW_DEVICE}" ]; then
+  . /etc/profile
+fi
+
+if [ -f "/usr/lib/autostart/quirks/devices/${QUIRK_DEVICE}/bin/charging_mode" ]; then
+  exec "/usr/lib/autostart/quirks/devices/${QUIRK_DEVICE}/bin/charging_mode" "$@"
+elif [ -f "/usr/lib/autostart/quirks/platforms/${HW_DEVICE}/bin/charging_mode" ]; then
+  exec "/usr/lib/autostart/quirks/platforms/${HW_DEVICE}/bin/charging_mode" "$@"
+else
+  echo "Charging-mode control is not supported on this device" >&2
+  exit 1
+fi

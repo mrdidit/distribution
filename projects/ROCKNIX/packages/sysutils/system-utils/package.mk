@@ -23,6 +23,8 @@ makeinstall_target() {
   cp ${PKG_DIR}/sources/scripts/ledcontrol ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/analog_sticks_ledcontrol ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/battery_led_status ${INSTALL}/usr/bin
+  cp ${PKG_DIR}/sources/scripts/charging_mode ${INSTALL}/usr/bin
+  cp ${PKG_DIR}/sources/scripts/kpfe_fast_charge ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/turbomode ${INSTALL}/usr/bin
   if [ -d "${PKG_DIR}/sources/devices/${DEVICE}" ]
   then
