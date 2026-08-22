@@ -48,6 +48,12 @@
 		serial0 = &uart7;			/* TODO: confirm debug UART pad (ROCKNIX DEBUG_TTY=/dev/ttyMSM0) */
 	};
 
+	charger-coordinator {
+		compatible = "konkr,pocket-fit-elite-charger";
+		master-charge-pump = <&hl7139_master>;
+		slave-charge-pump = <&hl7139_slave>;
+	};
+
 	chosen {
 		stdout-path = "serial0:115200n8";
 
@@ -883,6 +889,32 @@
  * power=TLMM125, en=TLMM92, irq=TLMM47; the SE's SPI personality, so &i2c1 stays off. */
 &qupv3_1 {
 	status = "okay";
+};
+
+/* Dual HL7139 charge pumps, transcribed from the live KPFE Android DT.
+ * Both devices and the KPFE-only coordinator probe with the pumps disabled.
+ * The coordinator owns the normal-PMIC/PPS hand-off as a paired operation. */
+&i2c5 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	hl7139_slave: charge-pump@5e {
+		compatible = "konkr,pocket-fit-elite-hl7139", "halomicro,hl7139";
+		reg = <0x5e>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <66 IRQ_TYPE_EDGE_FALLING>;
+		halomicro,role = "slave";
+		wakeup-source;
+	};
+
+	hl7139_master: charge-pump@5f {
+		compatible = "konkr,pocket-fit-elite-hl7139", "halomicro,hl7139";
+		reg = <0x5f>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <68 IRQ_TYPE_EDGE_FALLING>;
+		halomicro,role = "master";
+		wakeup-source;
+	};
 };
 
 &spi1 {

@@ -1,0 +1,569 @@
+From 42cb8fbdbb24a6fb3f41c0ad591a21591fd34df4 Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Fri, 14 Aug 2026 16:00:00 +0100
+Subject: [PATCH] power: supply: add KPFE HL7139 charge-pump monitoring
+
+The KONKR Pocket FIT Elite has two Halo Microelectronics HL7139 charge
+pumps on I2C5.  Stock Android exposes them independently as
+hl7139_master and hl7139_slave and leaves both disabled until its charging
+coordinator has completed the normal-charger and PPS hand-off.
+
+Add the hardware-facing driver needed before that coordinator is ported.
+It reproduces the stock register initialization and ADC conversions,
+allocates a power-supply descriptor per instance, logs interrupt status,
+and permits only the ONLINE property to be written.  Probe, failed probe,
+driver removal, and shutdown all leave the charge-pump enable bit clear.
+
+This patch does not request PPS voltage or automatically enable either
+pump.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ .../devicetree/bindings/vendor-prefixes.yaml       |   2 +
+ .../bindings/power/supply/halomicro,hl7139.yaml    |  67 +++
+ drivers/power/supply/Kconfig                       |  10 +
+ drivers/power/supply/Makefile                      |   1 +
+ drivers/power/supply/hl7139_charger.c              | 413 ++++++++++++++++++++
+ 5 files changed, 493 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
+ create mode 100644 drivers/power/supply/hl7139_charger.c
+
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 28784d66ae7b..62be64193941 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -687,6 +687,8 @@ patternProperties:
+                  use "gateworks" vendor prefix
+     deprecated: true
++  "^halomicro,.*":
++    description: Halo Microelectronics Co., Ltd.
+   "^hannstar,.*":
+     description: HannStar Display Corporation
+   "^haochuangyi,.*":
+     description: Shenzhen Haochuangyi Technology Co.,Ltd
+diff --git a/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml b/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
+new file mode 100644
+index 000000000000..d85a0cf65f03
+--- /dev/null
++++ b/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
+@@ -0,0 +1,67 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/power/supply/halomicro,hl7139.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Halo Microelectronics HL7139 switched-capacitor charge pump
++
++maintainers:
++  - mrdidit <26687854+mrdidit@users.noreply.github.com>
++
++description: |
++  The HL7139 is a switched-capacitor direct-charging device with voltage,
++  current and temperature ADCs.  A board may use multiple independently
++  addressed devices.  The role property gives each instance a stable Linux
++  power-supply name for a coordinating charger driver.
++
++allOf:
++  - $ref: power-supply.yaml#
++
++properties:
++  compatible:
++    const: halomicro,hl7139
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    maxItems: 1
++
++  halomicro,role:
++    description:
++      Logical role of this device.  It selects the corresponding
++      hl7139_master, hl7139_slave or hl7139_standalone power-supply name.
++    enum:
++      - master
++      - slave
++      - standalone
++
++  wakeup-source: true
++
++required:
++  - compatible
++  - reg
++  - halomicro,role
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/irq.h>
++
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        charge-pump@5f {
++            compatible = "halomicro,hl7139";
++            reg = <0x5f>;
++            interrupt-parent = <&tlmm>;
++            interrupts = <68 IRQ_TYPE_EDGE_FALLING>;
++            halomicro,role = "master";
++            wakeup-source;
++        };
++    };
++
++...
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 92f9f7aae92f..0b5e2b27fbb9 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -817,6 +817,16 @@ config CHARGER_BQ25980
+ 	  Say Y to enable support for the TI BQ25980, BQ25975 and BQ25960
+ 	  series of fast battery chargers.
+ 
++config CHARGER_HL7139
++	tristate "Halo Microelectronics HL7139 charge pump"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y or M to enable monitoring and manual control of Halo
++	  Microelectronics HL7139 switched-capacitor charge pumps.  This driver
++	  supports independently named master and slave instances.  It does not
++	  implement USB PD/PPS negotiation or a charging policy coordinator.
++
+ config CHARGER_BQ256XX
+ 	tristate "TI BQ256XX battery charger driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 4b79d5abc49a..e91d00ce95df 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -105,5 +105,6 @@ obj-$(CONFIG_CHARGER_BQ257XX)	+= bq257xx_charger.o
+ obj-$(CONFIG_CHARGER_BQ25890)	+= bq25890_charger.o
+ obj-$(CONFIG_CHARGER_BQ25980)	+= bq25980_charger.o
++obj-$(CONFIG_CHARGER_HL7139)	+= hl7139_charger.o
+ obj-$(CONFIG_CHARGER_BQ256XX)	+= bq256xx_charger.o
+ obj-$(CONFIG_CHARGER_RK817)	+= rk817_charger.o
+ obj-$(CONFIG_CHARGER_SMB347)	+= smb347-charger.o
+diff --git a/drivers/power/supply/hl7139_charger.c b/drivers/power/supply/hl7139_charger.c
+new file mode 100644
+index 000000000000..d59734c74b91
+--- /dev/null
++++ b/drivers/power/supply/hl7139_charger.c
+@@ -0,0 +1,413 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Halo Microelectronics HL7139 switched-capacitor charge pump
++ *
++ * The initialization and userspace interface are derived from the KONKR
++ * Pocket FIT Elite stock Android hl7139_charger driver.  Charging policy and
++ * PD/PPS negotiation deliberately live outside this hardware driver.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/device.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/string.h>
++
++#define HL7139_REG_DEVICE_ID		0x00
++#define  HL7139_DEVICE_ID_MASK		GENMASK(3, 0)
++#define  HL7139_DEVICE_ID		0x0a
++#define  HL7139_DEVICE_REV_MASK		GENMASK(7, 4)
++
++#define HL7139_REG_INT_FLAG		0x01
++#define HL7139_REG_INT_STAT_A		0x03
++#define HL7139_REG_INT_STAT_B		0x04
++#define HL7139_REG_STATUS_A		0x05
++#define  HL7139_STATUS_A_VIN_OVP	BIT(7)
++#define  HL7139_STATUS_A_VBAT_OVP	BIT(3)
++#define HL7139_REG_STATUS_B		0x06
++#define  HL7139_STATUS_B_IIN_OCP	BIT(7)
++#define  HL7139_STATUS_B_IBAT_OCP	BIT(6)
++#define  HL7139_STATUS_B_CFLY_SHORT	BIT(3)
++#define  HL7139_STATUS_B_THERMAL		BIT(0)
++#define HL7139_REG_STATUS_C		0x07
++
++#define HL7139_REG_CTRL0		0x12
++#define  HL7139_CTRL0_CHARGE_ENABLE	BIT(7)
++
++#define HL7139_REG_ADC_VBUS		0x42
++#define HL7139_REG_ADC_IBUS		0x44
++#define HL7139_REG_ADC_VBAT		0x46
++#define HL7139_REG_ADC_IBAT		0x48
++#define HL7139_REG_MAX			0x4f
++
++#define HL7139_VBUS_ADC_LSB_UV		4000
++#define HL7139_IBUS_ADC_LSB_UA		1100
++#define HL7139_VBAT_ADC_LSB_UV		1250
++#define HL7139_IBAT_ADC_LSB_UA		2200
++
++enum hl7139_role {
++	HL7139_ROLE_MASTER,
++	HL7139_ROLE_SLAVE,
++	HL7139_ROLE_STANDALONE,
++};
++
++struct hl7139 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct power_supply_desc psy_desc;
++	enum hl7139_role role;
++};
++
++static const struct reg_sequence hl7139_kpfe_init_regs[] = {
++	{ 0x12, 0x27 },
++	{ 0x02, 0xf2 },
++	{ 0x08, 0xa9 },
++	{ 0x0a, 0xae },
++	{ 0x0b, 0x88 },
++	{ 0x0c, 0x0f },
++	{ 0x0e, 0xb2 },
++	{ 0x10, 0xe0 },
++	{ 0x11, 0xdc },
++	{ 0x13, 0x01 },
++	{ 0x14, 0x08 },
++	{ 0x15, 0x00 },
++	{ 0x16, 0xff },
++	{ 0x41, 0x08 },
++	{ 0x40, 0x05 },
++};
++
++static const u8 hl7139_irq_regs[] = {
++	HL7139_REG_INT_FLAG,
++	HL7139_REG_INT_STAT_A,
++	HL7139_REG_INT_STAT_B,
++	HL7139_REG_STATUS_A,
++	HL7139_REG_STATUS_B,
++	HL7139_REG_STATUS_C,
++};
++
++static int hl7139_read_adc(struct hl7139 *chip, u8 reg, int scale)
++{
++	u8 buf[2];
++	int ret;
++
++	ret = regmap_bulk_read(chip->regmap, reg, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	return ((buf[0] << 4) + buf[1]) * scale;
++}
++
++static int hl7139_read_irq_regs(struct hl7139 *chip, u8 *values)
++{
++	unsigned int value;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(hl7139_irq_regs); i++) {
++		ret = regmap_read(chip->regmap, hl7139_irq_regs[i], &value);
++		if (ret)
++			return ret;
++
++		values[i] = value;
++	}
++
++	return 0;
++}
++
++static int hl7139_set_online(struct hl7139 *chip, bool online)
++{
++	u8 irq_values[ARRAY_SIZE(hl7139_irq_regs)];
++	int ret;
++
++	if (online) {
++		/* Stock clears the latched interrupt state before enabling. */
++		ret = hl7139_read_irq_regs(chip, irq_values);
++		if (ret)
++			return ret;
++	}
++
++	return regmap_update_bits(chip->regmap, HL7139_REG_CTRL0,
++				  HL7139_CTRL0_CHARGE_ENABLE,
++				  online ? HL7139_CTRL0_CHARGE_ENABLE : 0);
++}
++
++static void hl7139_disable(void *data)
++{
++	struct hl7139 *chip = data;
++	int ret;
++
++	ret = hl7139_set_online(chip, false);
++	if (ret)
++		dev_err(chip->dev, "failed to disable charge pump: %d\n", ret);
++}
++
++static enum power_supply_property hl7139_properties[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++};
++
++static int hl7139_get_property(struct power_supply *psy,
++			       enum power_supply_property property,
++				union power_supply_propval *val)
++{
++	struct hl7139 *chip = power_supply_get_drvdata(psy);
++	unsigned int reg;
++	int ret;
++
++	switch (property) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_ONLINE:
++	case POWER_SUPPLY_PROP_STATUS:
++		ret = regmap_read(chip->regmap, HL7139_REG_CTRL0, &reg);
++		if (ret)
++			return ret;
++
++		if (property == POWER_SUPPLY_PROP_ONLINE)
++			val->intval = !!(reg & HL7139_CTRL0_CHARGE_ENABLE);
++		else
++			val->intval = reg & HL7139_CTRL0_CHARGE_ENABLE ?
++				POWER_SUPPLY_STATUS_CHARGING :
++				POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = hl7139_read_adc(chip, HL7139_REG_ADC_VBUS,
++				      HL7139_VBUS_ADC_LSB_UV);
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = hl7139_read_adc(chip, HL7139_REG_ADC_IBUS,
++				      HL7139_IBUS_ADC_LSB_UA);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = hl7139_read_adc(chip, HL7139_REG_ADC_IBAT,
++				      HL7139_IBAT_ADC_LSB_UA);
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = hl7139_read_adc(chip, HL7139_REG_ADC_VBAT,
++				      HL7139_VBAT_ADC_LSB_UV);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (ret < 0)
++		return ret;
++
++	val->intval = ret;
++	return 0;
++}
++
++static int hl7139_set_property(struct power_supply *psy,
++			       enum power_supply_property property,
++				const union power_supply_propval *val)
++{
++	struct hl7139 *chip = power_supply_get_drvdata(psy);
++	int ret;
++
++	if (property != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++
++	ret = hl7139_set_online(chip, !!val->intval);
++	if (!ret)
++		power_supply_changed(psy);
++
++	return ret;
++}
++
++static int hl7139_property_is_writeable(struct power_supply *psy,
++					enum power_supply_property property)
++{
++	return property == POWER_SUPPLY_PROP_ONLINE;
++}
++
++static irqreturn_t hl7139_irq_thread(int irq, void *data)
++{
++	struct hl7139 *chip = data;
++	u8 values[ARRAY_SIZE(hl7139_irq_regs)];
++	int ret;
++
++	ret = hl7139_read_irq_regs(chip, values);
++	if (ret) {
++		dev_err_ratelimited(chip->dev,
++				    "failed to read interrupt status: %d\n", ret);
++		return IRQ_HANDLED;
++	}
++
++	dev_warn_ratelimited(chip->dev,
++			     "IRQ: flag=%02x stat-a=%02x stat-b=%02x status-a=%02x status-b=%02x status-c=%02x\n",
++		values[0], values[1], values[2], values[3], values[4], values[5]);
++
++	if (values[3] & HL7139_STATUS_A_VIN_OVP)
++		dev_warn_ratelimited(chip->dev, "VIN over-voltage\n");
++	if (values[3] & HL7139_STATUS_A_VBAT_OVP)
++		dev_warn_ratelimited(chip->dev, "VBAT over-voltage\n");
++	if (values[4] & HL7139_STATUS_B_IIN_OCP)
++		dev_warn_ratelimited(chip->dev, "input over-current\n");
++	if (values[4] & HL7139_STATUS_B_IBAT_OCP)
++		dev_warn_ratelimited(chip->dev, "battery over-current\n");
++	if (values[4] & HL7139_STATUS_B_CFLY_SHORT)
++		dev_err_ratelimited(chip->dev, "flying-capacitor short\n");
++	if (values[4] & HL7139_STATUS_B_THERMAL)
++		dev_err_ratelimited(chip->dev, "thermal shutdown\n");
++
++	power_supply_changed(chip->psy);
++	return IRQ_HANDLED;
++}
++
++static const struct regmap_config hl7139_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = HL7139_REG_MAX,
++};
++
++static int hl7139_parse_role(struct hl7139 *chip)
++{
++	const char *role;
++	int ret;
++
++	ret = device_property_read_string(chip->dev, "halomicro,role", &role);
++	if (ret)
++		return dev_err_probe(chip->dev, ret,
++				     "missing halomicro,role\n");
++
++	if (!strcmp(role, "master")) {
++		chip->role = HL7139_ROLE_MASTER;
++		chip->psy_desc.name = "hl7139_master";
++	} else if (!strcmp(role, "slave")) {
++		chip->role = HL7139_ROLE_SLAVE;
++		chip->psy_desc.name = "hl7139_slave";
++	} else if (!strcmp(role, "standalone")) {
++		chip->role = HL7139_ROLE_STANDALONE;
++		chip->psy_desc.name = "hl7139_standalone";
++	} else {
++		return dev_err_probe(chip->dev, -EINVAL,
++				     "invalid halomicro,role: %s\n", role);
++	}
++
++	return 0;
++}
++
++static int hl7139_probe(struct i2c_client *client)
++{
++	struct power_supply_config psy_config = {};
++	struct device *dev = &client->dev;
++	struct hl7139 *chip;
++	unsigned int ctrl0, id;
++	int ret;
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	chip->dev = dev;
++	chip->regmap = devm_regmap_init_i2c(client, &hl7139_regmap_config);
++	if (IS_ERR(chip->regmap))
++		return dev_err_probe(dev, PTR_ERR(chip->regmap),
++				     "failed to create regmap\n");
++
++	ret = regmap_read(chip->regmap, HL7139_REG_DEVICE_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read device ID\n");
++	if (FIELD_GET(HL7139_DEVICE_ID_MASK, id) != HL7139_DEVICE_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected device ID 0x%02x\n", id);
++
++	i2c_set_clientdata(client, chip);
++	ret = devm_add_action_or_reset(dev, hl7139_disable, chip);
++	if (ret)
++		return ret;
++
++	ret = regmap_multi_reg_write(chip->regmap, hl7139_kpfe_init_regs,
++				     ARRAY_SIZE(hl7139_kpfe_init_regs));
++	if (ret)
++		return dev_err_probe(dev, ret, "initialization failed\n");
++
++	ret = hl7139_set_online(chip, false);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to force pump off\n");
++
++	ret = regmap_read(chip->regmap, HL7139_REG_CTRL0, &ctrl0);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to verify pump state\n");
++	if (ctrl0 & HL7139_CTRL0_CHARGE_ENABLE)
++		return dev_err_probe(dev, -EIO, "charge pump remained enabled\n");
++
++	ret = hl7139_parse_role(chip);
++	if (ret)
++		return ret;
++
++	chip->psy_desc.type = POWER_SUPPLY_TYPE_MAINS;
++	chip->psy_desc.properties = hl7139_properties;
++	chip->psy_desc.num_properties = ARRAY_SIZE(hl7139_properties);
++	chip->psy_desc.get_property = hl7139_get_property;
++	chip->psy_desc.set_property = hl7139_set_property;
++	chip->psy_desc.property_is_writeable = hl7139_property_is_writeable;
++
++	psy_config.drv_data = chip;
++	psy_config.fwnode = dev_fwnode(dev);
++	chip->psy = devm_power_supply_register(dev, &chip->psy_desc,
++					       &psy_config);
++	if (IS_ERR(chip->psy))
++		return dev_err_probe(dev, PTR_ERR(chip->psy),
++				     "failed to register %s\n",
++				     chip->psy_desc.name);
++
++	if (client->irq) {
++		ret = devm_request_threaded_irq(dev, client->irq, NULL,
++						hl7139_irq_thread,
++						IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++						chip->psy_desc.name, chip);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request IRQ\n");
++	}
++
++	dev_info(dev, "%s detected, revision %u, disabled\n",
++		 chip->psy_desc.name,
++		 (unsigned int)FIELD_GET(HL7139_DEVICE_REV_MASK, id));
++
++	return 0;
++}
++
++static void hl7139_shutdown(struct i2c_client *client)
++{
++	struct hl7139 *chip = i2c_get_clientdata(client);
++
++	hl7139_disable(chip);
++}
++
++static const struct of_device_id hl7139_of_match[] = {
++	{ .compatible = "halomicro,hl7139" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hl7139_of_match);
++
++static const struct i2c_device_id hl7139_i2c_ids[] = {
++	{ "hl7139" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, hl7139_i2c_ids);
++
++static struct i2c_driver hl7139_driver = {
++	.driver = {
++		.name = "hl7139-charger",
++		.of_match_table = hl7139_of_match,
++	},
++	.probe = hl7139_probe,
++	.shutdown = hl7139_shutdown,
++	.id_table = hl7139_i2c_ids,
++};
++module_i2c_driver(hl7139_driver);
++
++MODULE_DESCRIPTION("Halo Microelectronics HL7139 charge-pump driver");
++MODULE_LICENSE("GPL");
+-- 
+2.51.0

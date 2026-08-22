@@ -1,0 +1,1072 @@
+From 20b8f9e7d332e9c8620415c0781c16e2af075dc5 Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Sat, 15 Aug 2026 13:00:00 +0100
+Subject: [PATCH] power: supply: qcom_battmgr: preserve KPFE charge behaviour
+
+Use the standard charge_behaviour interface for KPFE bypass control.
+Synchronize the selected policy across USB attach and detach events and
+firmware service restarts.
+
+KPFE firmware can recreate the Qualcomm charge path during PPS
+initialization without changing its property-29 latch. Re-arm the
+preselected inhibit policy with a guarded 1 -> 0 transition afterward.
+
+Use explicit fail-safe states so every uncertain SET1 is followed by SET0
+before topology is queried. Quarantine late untagged replies and fail
+closed on transport ambiguity. Discard stale PDR generations and quiesce
+all request workers before GLINK teardown.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 863 +++++++++++++++++++++++++++-
+ 1 file changed, 846 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 7c19f4f..27157a3 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ #include <linux/auxiliary_bus.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
+@@ -28,6 +29,13 @@ enum qcom_battmgr_variant {
+ 	QCOM_BATTMGR_X1E80100,
+ };
+ 
++enum qcom_battmgr_kpfe_rearm_state {
++	KPFE_REARM_IDLE,
++	KPFE_REARM_PREPARE,
++	KPFE_REARM_DISABLE_ONLY,
++	KPFE_REARM_RECONCILE,
++};
++
+ #define BATTMGR_BAT_STATUS		0x1
+ 
+ #define BATTMGR_REQUEST_NOTIFICATION	0x4
+@@ -95,6 +103,12 @@ enum qcom_battmgr_variant {
+ #define KPFE_PPS_VOLTAGE_STEP_UV	20000
+ #define KPFE_INPUT_CURRENT_MIN_UA	13000
+ #define KPFE_INPUT_CURRENT_MAX_UA	5000000
++#define KPFE_BYPASS_REARM_DELAY_MS	2000
++#define KPFE_BYPASS_RETRY_MS		250
++#define KPFE_BYPASS_RETRY_TIMEOUT_MS	5000
++#define KPFE_BYPASS_SLOW_RETRY_MS	5000
++#define KPFE_BYPASS_ACK_DRAIN_MS	1000
++#define KPFE_BYPASS_ACK_DRAIN_MAX	2
+ 
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
+@@ -334,6 +348,7 @@ struct qcom_battmgr {
+ 	struct completion ack;
+ 
+ 	bool service_up;
++	bool shutting_down;
+ 
+ 	struct qcom_battmgr_info info;
+ 	struct qcom_battmgr_status status;
+@@ -343,19 +358,41 @@ struct qcom_battmgr {
+ 	unsigned int expected_usb_set_property;
+ 
+ 	struct work_struct enable_work;
++	struct work_struct kpfe_charge_work;
++	struct delayed_work kpfe_charge_rearm_work;
+ 
+ 	/*
+ 	 * @lock is used to prevent concurrent power supply requests to the
+ 	 * firmware, as it then stops responding.
+ 	 */
+ 	struct mutex lock;
++
++	enum power_supply_charge_behaviour kpfe_charge_behaviour;
++	bool kpfe_ack_tainted;
++	bool kpfe_usb_online;
++	bool kpfe_usb_online_valid;
++	enum qcom_battmgr_kpfe_rearm_state kpfe_rearm_state;
++	bool kpfe_rearm_pulse_confirmed;
++	bool kpfe_rearm_prepare_after_reconcile;
++	unsigned long kpfe_rearm_not_before;
++	unsigned long kpfe_rearm_fast_deadline;
++	u32 kpfe_rearm_service_gen;
++	u32 kpfe_ready_service_gen;
++	atomic_t kpfe_service_gen;
+ };
+ 
+-static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
++static int qcom_battmgr_request_once(struct qcom_battmgr *battmgr, void *data,
++				     size_t len)
+ {
+ 	unsigned long left;
+ 	int ret;
+ 
++	if (READ_ONCE(battmgr->shutting_down) || !READ_ONCE(battmgr->client))
++		return -ESHUTDOWN;
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    READ_ONCE(battmgr->kpfe_ack_tainted))
++		return -EUCLEAN;
++
+ 	reinit_completion(&battmgr->ack);
+ 
+ 	battmgr->error = 0;
+@@ -371,6 +408,48 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
+ 	return battmgr->error;
+ }
+ 
++static int qcom_battmgr_drain_ack(struct qcom_battmgr *battmgr,
++				  unsigned long timeout,
++				  unsigned int max_responses)
++{
++	unsigned long left;
++	unsigned int drained;
++
++	/*
++	 * Firmware responses carry no token. Restart a full quiet interval after
++	 * each expected late ACK instead of trusting the first completion.
++	 */
++	for (drained = 0; drained <= max_responses; drained++) {
++		reinit_completion(&battmgr->ack);
++		left = wait_for_completion_timeout(&battmgr->ack, timeout);
++		if (!left)
++			return 0;
++	}
++
++	reinit_completion(&battmgr->ack);
++	WRITE_ONCE(battmgr->kpfe_ack_tainted, true);
++	return -EOVERFLOW;
++}
++
++static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data,
++				size_t len)
++{
++	int drain_ret;
++	int ret;
++
++	ret = qcom_battmgr_request_once(battmgr, data, len);
++	if (ret == -ETIMEDOUT && battmgr->variant == QCOM_BATTMGR_KPFE) {
++		drain_ret = qcom_battmgr_drain_ack(battmgr, HZ, 1);
++		if (drain_ret) {
++			dev_err_ratelimited(battmgr->dev,
++					    "too many late KPFE firmware responses\n");
++			return drain_ret;
++		}
++	}
++
++	return ret;
++}
++
+ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
+ 					 int property, u32 value)
+ {
+@@ -386,6 +465,22 @@ static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcod
+ 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+ }
+ 
++static int qcom_battmgr_request_property_once(struct qcom_battmgr *battmgr,
++					      int opcode, int property,
++					      u32 value)
++{
++	struct qcom_battmgr_property_request request = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(opcode),
++		.battery = cpu_to_le32(0),
++		.property = cpu_to_le32(property),
++		.value = cpu_to_le32(value),
++	};
++
++	return qcom_battmgr_request_once(battmgr, &request, sizeof(request));
++}
++
+ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
+ {
+ 	struct qcom_battmgr_update_request request = {
+@@ -531,9 +626,18 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+-	if (psp == POWER_SUPPLY_PROP_ONLINE &&
+-	    battmgr->variant != QCOM_BATTMGR_KPFE)
++	if (battmgr->variant != QCOM_BATTMGR_KPFE &&
++	    (psp == POWER_SUPPLY_PROP_ONLINE ||
++	     psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR))
+ 		return -EINVAL;
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) {
++		mutex_lock(&battmgr->lock);
++		val->intval = battmgr->kpfe_charge_behaviour;
++		mutex_unlock(&battmgr->lock);
++
++		return 0;
++	}
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+@@ -554,7 +658,8 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		if (battmgr->variant == QCOM_BATTMGR_KPFE &&
+-		    !battmgr->info.online)
++		    !battmgr->info.online &&
++		    battmgr->status.status == POWER_SUPPLY_STATUS_CHARGING)
+ 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		else
+ 			val->intval = battmgr->status.status;
+@@ -793,7 +898,7 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+ 
+ 	switch (psp) {
+-	case POWER_SUPPLY_PROP_ONLINE:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return battmgr->variant == QCOM_BATTMGR_KPFE;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+@@ -805,30 +910,152 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static int qcom_battmgr_kpfe_send_charging(struct qcom_battmgr *battmgr,
++					   bool allow_charging)
++{
++	struct qcom_battmgr_property_request request = {
++		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
++		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
++		.hdr.opcode = cpu_to_le32(BATTMGR_BAT_PROPERTY_SET),
++		.battery = cpu_to_le32(0),
++		.property = cpu_to_le32(BATT_ONLINE),
++		.value = cpu_to_le32(allow_charging),
++	};
++
++	if (READ_ONCE(battmgr->shutting_down) || !READ_ONCE(battmgr->client))
++		return -ESHUTDOWN;
++
++	return pmic_glink_send(battmgr->client, &request, sizeof(request));
++}
++
++static int qcom_battmgr_kpfe_set_charging(struct qcom_battmgr *battmgr,
++					  bool allow_charging)
++{
++	int drain_ret;
++	int send_ret;
++	int ret;
++
++	ret = qcom_battmgr_request_property_once(battmgr,
++						 BATTMGR_BAT_PROPERTY_SET,
++						 BATT_ONLINE, allow_charging);
++	if (ret && ret != -ESHUTDOWN && ret != -EUCLEAN) {
++		/* The very next firmware send must neutralize any uncertain SET1. */
++		reinit_completion(&battmgr->ack);
++		battmgr->error = 0;
++		send_ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++		if (send_ret < 0)
++			send_ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++		drain_ret = qcom_battmgr_drain_ack(battmgr,
++						   msecs_to_jiffies(KPFE_BYPASS_ACK_DRAIN_MS),
++						   KPFE_BYPASS_ACK_DRAIN_MAX);
++		if (send_ret < 0)
++			dev_err_ratelimited(battmgr->dev,
++					    "failed to send emergency KPFE SET0: %d\n",
++					    send_ret);
++		if (send_ret < 0) {
++			WRITE_ONCE(battmgr->kpfe_ack_tainted, true);
++			ret = send_ret;
++		}
++		if (drain_ret)
++			dev_err_ratelimited(battmgr->dev,
++					    "KPFE SET response quarantine overflow\n");
++		if (drain_ret)
++			ret = drain_ret;
++	} else if (ret == -EUCLEAN) {
++		/* A tainted transport may issue only the idempotent fail-safe SET0. */
++		send_ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++		if (send_ret < 0)
++			qcom_battmgr_kpfe_send_charging(battmgr, false);
++	}
++	if (!ret)
++		battmgr->info.online = allow_charging;
++
++	return ret;
++}
++
++static int qcom_battmgr_kpfe_quarantine_disable(struct qcom_battmgr *battmgr)
++{
++	int drain_ret;
++	int ret;
++
++	/*
++	 * The SET acknowledgment does not echo its value. Send SET0 without
++	 * waiting so an ambiguous SET1 is made fail-safe at once, then keep the
++	 * request mutex held while all usual late responses are quarantined.
++	 */
++	reinit_completion(&battmgr->ack);
++	battmgr->error = 0;
++	ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++	if (ret < 0)
++		ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++
++	drain_ret = qcom_battmgr_drain_ack(battmgr,
++					   msecs_to_jiffies(KPFE_BYPASS_ACK_DRAIN_MS),
++					   KPFE_BYPASS_ACK_DRAIN_MAX);
++	if (drain_ret)
++		return drain_ret;
++
++	/* This waited SET0 also drains its own timeout before the mutex opens. */
++	return qcom_battmgr_kpfe_set_charging(battmgr, false);
++}
++
++static int qcom_battmgr_kpfe_update_usb_online(struct qcom_battmgr *battmgr)
++{
++	return qcom_battmgr_request_property(battmgr,
++					     BATTMGR_USB_PROPERTY_GET,
++					     USB_ONLINE, 0);
++}
++
++static int qcom_battmgr_kpfe_update_usb_online_once(struct qcom_battmgr *battmgr)
++{
++	return qcom_battmgr_request_property_once(battmgr,
++						  BATTMGR_USB_PROPERTY_GET,
++						  USB_ONLINE, 0);
++}
++
+ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 					 enum power_supply_property psp,
+ 					 const union power_supply_propval *pval)
+ {
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	enum power_supply_charge_behaviour behaviour;
++	bool allow_charging;
+ 	int ret;
+ 
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+ 	switch (psp) {
+-	case POWER_SUPPLY_PROP_ONLINE:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		if (battmgr->variant != QCOM_BATTMGR_KPFE)
+ 			return -EINVAL;
+ 
+-		if (pval->intval != 0 && pval->intval != 1)
++		behaviour = pval->intval;
++		if (behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++		    behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+ 			return -EINVAL;
+ 
+ 		mutex_lock(&battmgr->lock);
+-		ret = qcom_battmgr_request_property(battmgr,
+-						    BATTMGR_BAT_PROPERTY_SET,
+-						    BATT_ONLINE, pval->intval);
+-		if (!ret)
+-			battmgr->info.online = pval->intval;
++		ret = qcom_battmgr_kpfe_update_usb_online(battmgr);
++		if (ret)
++			goto out_unlock;
++
++		allow_charging = !battmgr->usb.online ||
++			behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		ret = qcom_battmgr_kpfe_set_charging(battmgr, allow_charging);
++		if (!ret) {
++			battmgr->kpfe_charge_behaviour = behaviour;
++			battmgr->kpfe_usb_online = battmgr->usb.online;
++			WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++			battmgr->kpfe_rearm_state = KPFE_REARM_IDLE;
++			battmgr->kpfe_rearm_pulse_confirmed = false;
++			battmgr->kpfe_rearm_prepare_after_reconcile = false;
++			battmgr->kpfe_rearm_not_before = 0;
++			battmgr->kpfe_rearm_fast_deadline = 0;
++			cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		}
++
++out_unlock:
+ 		mutex_unlock(&battmgr->lock);
+ 		if (!ret)
+ 			power_supply_changed(psy);
+@@ -988,7 +1215,7 @@ static const enum power_supply_property kpfe_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
+-	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ 	POWER_SUPPLY_PROP_CHARGE_TYPE,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+@@ -1014,6 +1241,8 @@ static const enum power_supply_property kpfe_bat_props[] = {
+ static const struct power_supply_desc kpfe_bat_psy_desc = {
+ 	.name = "battery",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.properties = kpfe_bat_props,
+ 	.num_properties = ARRAY_SIZE(kpfe_bat_props),
+ 	.get_property = qcom_battmgr_bat_get_property,
+@@ -1412,6 +1641,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 		power_supply_changed(battmgr->bat_psy);
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
++		if (battmgr->variant == QCOM_BATTMGR_KPFE)
++			schedule_work(&battmgr->kpfe_charge_work);
+ 		power_supply_changed(battmgr->usb_psy);
+ 		break;
+ 	case NOTIF_WLS_PROPERTY:
+@@ -1831,6 +2062,9 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 	struct qcom_battmgr *battmgr = priv;
+ 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+ 
++	if (READ_ONCE(battmgr->shutting_down))
++		return;
++
+ 	if (opcode == BATTMGR_NOTIFICATION)
+ 		qcom_battmgr_notification(battmgr, data, len);
+ 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+@@ -1840,6 +2074,488 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
++static bool qcom_battmgr_kpfe_service_current(struct qcom_battmgr *battmgr,
++					      u32 service_gen)
++{
++	return READ_ONCE(battmgr->service_up) &&
++		service_gen == (u32)atomic_read(&battmgr->kpfe_service_gen);
++}
++
++static bool qcom_battmgr_kpfe_service_ready(struct qcom_battmgr *battmgr,
++					    u32 service_gen)
++{
++	return qcom_battmgr_kpfe_service_current(battmgr, service_gen) &&
++		READ_ONCE(battmgr->kpfe_ready_service_gen) == service_gen;
++}
++
++static void qcom_battmgr_kpfe_clear_rearm_locked(struct qcom_battmgr *battmgr)
++{
++	battmgr->kpfe_rearm_state = KPFE_REARM_IDLE;
++	battmgr->kpfe_rearm_pulse_confirmed = false;
++	battmgr->kpfe_rearm_prepare_after_reconcile = false;
++	battmgr->kpfe_rearm_not_before = 0;
++	battmgr->kpfe_rearm_fast_deadline = 0;
++}
++
++static void qcom_battmgr_kpfe_queue_rearm_locked(struct qcom_battmgr *battmgr,
++						 unsigned long delay)
++{
++	if (!qcom_battmgr_kpfe_service_ready(battmgr,
++					     battmgr->kpfe_rearm_service_gen))
++		return;
++
++	mod_delayed_work(system_wq, &battmgr->kpfe_charge_rearm_work, delay);
++}
++
++static void qcom_battmgr_kpfe_start_rearm_locked(struct qcom_battmgr *battmgr,
++						 unsigned int delay_ms)
++{
++	unsigned long now = jiffies;
++	u32 service_gen = (u32)atomic_read(&battmgr->kpfe_service_gen);
++
++	battmgr->kpfe_rearm_state = KPFE_REARM_PREPARE;
++	battmgr->kpfe_rearm_pulse_confirmed = false;
++	battmgr->kpfe_rearm_prepare_after_reconcile = false;
++	battmgr->kpfe_rearm_not_before = now +
++		msecs_to_jiffies(KPFE_BYPASS_REARM_DELAY_MS);
++	battmgr->kpfe_rearm_fast_deadline = now +
++		msecs_to_jiffies(KPFE_BYPASS_RETRY_TIMEOUT_MS);
++	battmgr->kpfe_rearm_service_gen = service_gen;
++	qcom_battmgr_kpfe_queue_rearm_locked(battmgr,
++					     msecs_to_jiffies(delay_ms));
++}
++
++static void qcom_battmgr_kpfe_prepare_rearm_locked(struct qcom_battmgr *battmgr,
++						   unsigned int delay_ms)
++{
++	u32 service_gen = (u32)atomic_read(&battmgr->kpfe_service_gen);
++
++	if (battmgr->kpfe_rearm_state != KPFE_REARM_IDLE &&
++	    battmgr->kpfe_rearm_service_gen == service_gen) {
++		qcom_battmgr_kpfe_queue_rearm_locked(battmgr,
++						     msecs_to_jiffies(delay_ms));
++		return;
++	}
++
++	qcom_battmgr_kpfe_start_rearm_locked(battmgr, delay_ms);
++}
++
++static bool qcom_battmgr_kpfe_retry_rearm_locked(struct qcom_battmgr *battmgr,
++						 bool slow_only)
++{
++	bool slow = slow_only || !battmgr->kpfe_rearm_fast_deadline ||
++		time_after_eq(jiffies, battmgr->kpfe_rearm_fast_deadline);
++	unsigned int delay_ms = slow ? KPFE_BYPASS_SLOW_RETRY_MS :
++		KPFE_BYPASS_RETRY_MS;
++
++	qcom_battmgr_kpfe_queue_rearm_locked(battmgr,
++					     msecs_to_jiffies(delay_ms));
++
++	return slow;
++}
++
++static void qcom_battmgr_kpfe_charge_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr =
++		container_of(work, struct qcom_battmgr, kpfe_charge_work);
++	bool allow_charging;
++	bool known_attach;
++	bool notify = false;
++	bool pending_rearm;
++	bool stale = false;
++	bool usb_online;
++	bool was_offline;
++	bool was_valid;
++	u32 service_gen;
++	int ret = 0;
++
++	service_gen = (u32)atomic_read(&battmgr->kpfe_service_gen);
++	if (!qcom_battmgr_kpfe_service_ready(battmgr, service_gen))
++		return;
++
++	mutex_lock(&battmgr->lock);
++	if (!qcom_battmgr_kpfe_service_ready(battmgr, service_gen)) {
++		stale = true;
++		goto out_unlock;
++	}
++
++	if (battmgr->kpfe_rearm_state != KPFE_REARM_IDLE &&
++	    battmgr->kpfe_rearm_service_gen != service_gen)
++		qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++
++	was_valid = READ_ONCE(battmgr->kpfe_usb_online_valid);
++	was_offline = was_valid && !battmgr->kpfe_usb_online;
++	pending_rearm = battmgr->kpfe_rearm_state != KPFE_REARM_IDLE &&
++		battmgr->kpfe_rearm_service_gen == service_gen;
++	if (pending_rearm &&
++	    (battmgr->kpfe_rearm_state == KPFE_REARM_DISABLE_ONLY ||
++	     battmgr->kpfe_rearm_state == KPFE_REARM_RECONCILE)) {
++		qcom_battmgr_kpfe_queue_rearm_locked(battmgr, 0);
++		goto out_unlock;
++	}
++
++	ret = qcom_battmgr_kpfe_update_usb_online(battmgr);
++	if (ret) {
++		if (battmgr->kpfe_charge_behaviour ==
++		    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE &&
++		    (was_offline || !was_valid || pending_rearm)) {
++			qcom_battmgr_kpfe_prepare_rearm_locked(battmgr,
++							       KPFE_BYPASS_RETRY_MS);
++		}
++		goto out_unlock;
++	}
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++
++	usb_online = battmgr->usb.online;
++	known_attach = was_offline && usb_online;
++
++	if (was_valid && battmgr->kpfe_usb_online == usb_online) {
++		/* Recheck a possibly stale offline read from an attach notification. */
++		if (!usb_online &&
++		    battmgr->kpfe_charge_behaviour ==
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE &&
++		    !pending_rearm)
++			qcom_battmgr_kpfe_prepare_rearm_locked(battmgr,
++							       KPFE_BYPASS_RETRY_MS);
++		goto out_unlock;
++	}
++
++	allow_charging = !usb_online ||
++		battmgr->kpfe_charge_behaviour ==
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	ret = qcom_battmgr_kpfe_set_charging(battmgr, allow_charging);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++
++	if (ret) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		if (battmgr->kpfe_charge_behaviour ==
++		    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			qcom_battmgr_kpfe_prepare_rearm_locked(battmgr,
++							       KPFE_BYPASS_RETRY_MS);
++	} else {
++		battmgr->kpfe_usb_online = usb_online;
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++		notify = true;
++
++		if (!usb_online || allow_charging) {
++			qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++			cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		} else if (known_attach || !was_valid || pending_rearm) {
++			qcom_battmgr_kpfe_prepare_rearm_locked(battmgr,
++							       KPFE_BYPASS_REARM_DELAY_MS);
++		}
++	}
++
++out_unlock:
++	mutex_unlock(&battmgr->lock);
++
++	if (ret && !stale)
++		dev_warn_ratelimited(battmgr->dev,
++				     "failed to synchronize KPFE charge behaviour: %d\n",
++				     ret);
++	else if (notify)
++		power_supply_changed(battmgr->bat_psy);
++}
++
++static void qcom_battmgr_kpfe_charge_rearm_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
++						    struct qcom_battmgr,
++						    kpfe_charge_rearm_work);
++	bool allow_failed = false;
++	bool completed = false;
++	bool disable_failed = false;
++	bool notify = false;
++	bool pulse_uncertain = false;
++	bool slow_retry = false;
++	bool stale = false;
++	unsigned long delay;
++	u32 service_gen;
++	int allow_ret = 0;
++	int disable_ret = 0;
++	int pulse_ret = 0;
++	int usb_ret = 0;
++
++	service_gen = (u32)atomic_read(&battmgr->kpfe_service_gen);
++	if (!qcom_battmgr_kpfe_service_ready(battmgr, service_gen))
++		return;
++
++	mutex_lock(&battmgr->lock);
++	if (!qcom_battmgr_kpfe_service_ready(battmgr, service_gen) ||
++	    battmgr->kpfe_rearm_service_gen != service_gen) {
++		stale = true;
++		goto out_unlock;
++	}
++
++	if (battmgr->kpfe_charge_behaviour !=
++	    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
++		qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++		cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		goto out_unlock;
++	}
++
++	switch (battmgr->kpfe_rearm_state) {
++	case KPFE_REARM_PREPARE:
++		goto prepare;
++	case KPFE_REARM_DISABLE_ONLY:
++		goto disable_only;
++	case KPFE_REARM_RECONCILE:
++		goto reconcile;
++	case KPFE_REARM_IDLE:
++	default:
++		goto out_unlock;
++	}
++
++prepare:
++	/* PREPARE always establishes the fail-safe SET0 before any USB GET. */
++	battmgr->kpfe_rearm_state = KPFE_REARM_DISABLE_ONLY;
++	battmgr->kpfe_rearm_prepare_after_reconcile = true;
++	disable_ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (disable_ret) {
++		disable_failed = true;
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++	battmgr->kpfe_rearm_state = KPFE_REARM_PREPARE;
++	battmgr->kpfe_rearm_prepare_after_reconcile = false;
++
++	usb_ret = qcom_battmgr_kpfe_update_usb_online(battmgr);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (usb_ret) {
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++	if (!battmgr->usb.online)
++		goto restore_offline;
++
++	battmgr->kpfe_usb_online = true;
++	WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++	notify = true;
++	if (time_before(jiffies, battmgr->kpfe_rearm_not_before)) {
++		delay = battmgr->kpfe_rearm_not_before - jiffies;
++		qcom_battmgr_kpfe_queue_rearm_locked(battmgr, delay);
++		goto out_unlock;
++	}
++
++	/*
++	 * KPFE firmware can initialize the Qualcomm path after the first USB
++	 * online notification without changing its BATT_ONLINE latch. Re-arm
++	 * the already-selected inhibit policy after PPS initialization by
++	 * issuing one guarded 1 -> 0 transition. Enter DISABLE_ONLY before
++	 * SET1 because a transport timeout can still mean that SET1 applied.
++	 */
++	battmgr->kpfe_rearm_state = KPFE_REARM_DISABLE_ONLY;
++	battmgr->kpfe_rearm_pulse_confirmed = false;
++	battmgr->kpfe_rearm_prepare_after_reconcile = false;
++	pulse_ret = qcom_battmgr_kpfe_set_charging(battmgr, true);
++	if (!pulse_ret) {
++		battmgr->kpfe_rearm_pulse_confirmed = true;
++	} else {
++		pulse_uncertain = true;
++		if (pulse_ret != -ETIMEDOUT)
++			battmgr->kpfe_rearm_prepare_after_reconcile = true;
++	}
++
++	/* A successful SET1 ACK is the only dwell; SET0 is always next. */
++	disable_ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (disable_ret) {
++		disable_failed = true;
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++
++	battmgr->kpfe_rearm_state = KPFE_REARM_RECONCILE;
++	goto reconcile;
++
++disable_only:
++	/* Never put a USB GET in front of this fail-safe SET0 retry. */
++	disable_ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (disable_ret) {
++		disable_failed = true;
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++
++	battmgr->kpfe_rearm_state = KPFE_REARM_RECONCILE;
++
++reconcile:
++	usb_ret = qcom_battmgr_kpfe_update_usb_online(battmgr);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (usb_ret) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  true);
++		goto out_unlock;
++	}
++
++	if (battmgr->usb.online) {
++		battmgr->kpfe_usb_online = true;
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++		if (battmgr->kpfe_rearm_prepare_after_reconcile) {
++			qcom_battmgr_kpfe_start_rearm_locked(battmgr,
++							     KPFE_BYPASS_REARM_DELAY_MS);
++			notify = true;
++			goto out_unlock;
++		}
++		completed = battmgr->kpfe_rearm_pulse_confirmed;
++		qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++		cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		notify = true;
++		goto out_unlock;
++	}
++
++restore_offline:
++	/*
++	 * USB is authoritatively offline. Restore the normal offline SET1
++	 * latch, then verify that the cable did not reattach during the write.
++	 */
++	battmgr->kpfe_rearm_state = KPFE_REARM_DISABLE_ONLY;
++	battmgr->kpfe_rearm_pulse_confirmed = false;
++	battmgr->kpfe_rearm_prepare_after_reconcile = true;
++	allow_ret = qcom_battmgr_kpfe_set_charging(battmgr, true);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		/* A SET1 may have applied, so make one old-generation SET0 attempt. */
++		qcom_battmgr_kpfe_set_charging(battmgr, false);
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (allow_ret) {
++		allow_failed = true;
++		disable_ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++		if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++			WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++			stale = true;
++			goto out_unlock;
++		}
++		if (disable_ret)
++			disable_failed = true;
++		else
++			notify = true;
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++
++	usb_ret = qcom_battmgr_kpfe_update_usb_online_once(battmgr);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		/* A SET1 may be active; neutralize it before discarding the work. */
++		if (usb_ret)
++			qcom_battmgr_kpfe_quarantine_disable(battmgr);
++		else
++			qcom_battmgr_kpfe_set_charging(battmgr, false);
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (!usb_ret && !battmgr->usb.online) {
++		battmgr->kpfe_usb_online = false;
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++		qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++		cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		notify = true;
++		goto out_unlock;
++	}
++
++	/* Unknown or reattached: restore SET0 before doing anything else. */
++	if (usb_ret)
++		disable_ret = qcom_battmgr_kpfe_quarantine_disable(battmgr);
++	else
++		disable_ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++	if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		stale = true;
++		goto out_unlock;
++	}
++	if (usb_ret) {
++		if (disable_ret)
++			disable_failed = true;
++		else
++			notify = true;
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++	if (disable_ret) {
++		disable_failed = true;
++		slow_retry = qcom_battmgr_kpfe_retry_rearm_locked(battmgr,
++								  false);
++		goto out_unlock;
++	}
++
++	battmgr->kpfe_usb_online = true;
++	WRITE_ONCE(battmgr->kpfe_usb_online_valid, true);
++	qcom_battmgr_kpfe_start_rearm_locked(battmgr,
++					     KPFE_BYPASS_REARM_DELAY_MS);
++	notify = true;
++
++out_unlock:
++	mutex_unlock(&battmgr->lock);
++
++	if (pulse_uncertain)
++		dev_warn_ratelimited(battmgr->dev,
++				     "KPFE inhibit re-arm SET1 failed or was not acknowledged: %d\n",
++				     pulse_ret);
++	if (disable_failed && slow_retry)
++		dev_err_ratelimited(battmgr->dev,
++				    "still unable to restore KPFE inhibited charging: %d\n",
++				    disable_ret);
++	else if (allow_failed && slow_retry)
++		dev_warn_ratelimited(battmgr->dev,
++				     "still unable to restore KPFE offline charging state: %d\n",
++				     allow_ret);
++	else if (usb_ret && slow_retry)
++		dev_warn_ratelimited(battmgr->dev,
++				     "still unable to verify KPFE USB state: %d\n",
++				     usb_ret);
++	if (completed)
++		dev_info(battmgr->dev,
++			 "re-armed KPFE inhibited charging after USB attach\n");
++
++	if (notify)
++		power_supply_changed(battmgr->bat_psy);
++
++	if (stale)
++		dev_dbg(battmgr->dev, "discarded stale KPFE charge re-arm work\n");
++}
++
+ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ {
+ 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+@@ -1848,25 +2564,129 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 		.hdr.type = cpu_to_le32(PMIC_GLINK_NOTIFY),
+ 		.hdr.opcode = cpu_to_le32(BATTMGR_REQUEST_NOTIFICATION),
+ 	};
+-	int ret;
++	bool queue_kpfe = false;
++	bool stale = false;
++	bool taint_recovery_failed = false;
++	u32 service_gen = 0;
++	int ret = 0;
++
++	if (battmgr->variant == QCOM_BATTMGR_KPFE) {
++		service_gen = (u32)atomic_read(&battmgr->kpfe_service_gen);
++		if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen))
++			return;
++	}
+ 
++	mutex_lock(&battmgr->lock);
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    !qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++		stale = true;
++		goto out_unlock;
++	}
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    READ_ONCE(battmgr->kpfe_ack_tainted)) {
++		/* Reassert fail-safe SET0 on the new service before reopening RPCs. */
++		reinit_completion(&battmgr->ack);
++		battmgr->error = 0;
++		ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++		if (ret < 0)
++			ret = qcom_battmgr_kpfe_send_charging(battmgr, false);
++		if (ret < 0) {
++			taint_recovery_failed = true;
++			goto out_unlock;
++		}
++		ret = qcom_battmgr_drain_ack(battmgr,
++					     msecs_to_jiffies(KPFE_BYPASS_ACK_DRAIN_MS),
++					     KPFE_BYPASS_ACK_DRAIN_MAX);
++		if (ret) {
++			taint_recovery_failed = true;
++			goto out_unlock;
++		}
++		if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++			stale = true;
++			goto out_unlock;
++		}
++		WRITE_ONCE(battmgr->kpfe_ack_tainted, false);
++		ret = qcom_battmgr_kpfe_set_charging(battmgr, false);
++		if (ret) {
++			WRITE_ONCE(battmgr->kpfe_ack_tainted, true);
++			taint_recovery_failed = true;
++			goto out_unlock;
++		}
++		if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++			WRITE_ONCE(battmgr->kpfe_ack_tainted, true);
++			stale = true;
++			goto out_unlock;
++		}
++	}
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+-	if (ret)
++	if (!ret && battmgr->variant == QCOM_BATTMGR_KPFE) {
++		if (!qcom_battmgr_kpfe_service_current(battmgr, service_gen)) {
++			stale = true;
++			goto out_unlock;
++		}
++
++		WRITE_ONCE(battmgr->kpfe_ready_service_gen, service_gen);
++		WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		qcom_battmgr_kpfe_clear_rearm_locked(battmgr);
++		cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++		if (battmgr->kpfe_charge_behaviour ==
++		    POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			qcom_battmgr_kpfe_prepare_rearm_locked(battmgr,
++							       KPFE_BYPASS_REARM_DELAY_MS);
++		queue_kpfe = true;
++	}
++
++out_unlock:
++	mutex_unlock(&battmgr->lock);
++
++	if (taint_recovery_failed)
++		dev_err(battmgr->dev,
++			"failed to recover tainted KPFE charge transport: %d\n", ret);
++	else if (ret && !stale)
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
++	else if (queue_kpfe &&
++		 qcom_battmgr_kpfe_service_ready(battmgr, service_gen))
++		schedule_work(&battmgr->kpfe_charge_work);
+ }
+ 
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+ 
++	if (READ_ONCE(battmgr->shutting_down))
++		return;
++
+ 	if (state == SERVREG_SERVICE_STATE_UP) {
+-		battmgr->service_up = true;
++		atomic_inc(&battmgr->kpfe_service_gen);
++		WRITE_ONCE(battmgr->service_up, true);
+ 		schedule_work(&battmgr->enable_work);
+ 	} else {
+-		battmgr->service_up = false;
++		WRITE_ONCE(battmgr->service_up, false);
++		atomic_inc(&battmgr->kpfe_service_gen);
++		if (battmgr->variant == QCOM_BATTMGR_KPFE) {
++			cancel_delayed_work(&battmgr->kpfe_charge_rearm_work);
++			WRITE_ONCE(battmgr->kpfe_usb_online_valid, false);
++		}
+ 	}
+ }
+ 
++static void qcom_battmgr_cancel_work(void *data)
++{
++	struct qcom_battmgr *battmgr = data;
++
++	WRITE_ONCE(battmgr->shutting_down, true);
++	WRITE_ONCE(battmgr->service_up, false);
++	atomic_inc(&battmgr->kpfe_service_gen);
++	disable_work_sync(&battmgr->enable_work);
++	disable_work_sync(&battmgr->kpfe_charge_work);
++	disable_delayed_work_sync(&battmgr->kpfe_charge_rearm_work);
++
++	/* Drain synchronous sysfs requests before devres releases the client. */
++	mutex_lock(&battmgr->lock);
++	WRITE_ONCE(battmgr->client, NULL);
++	mutex_unlock(&battmgr->lock);
++}
++
+ static const struct of_device_id qcom_battmgr_of_variants[] = {
+ 	{ .compatible = "qcom,glymur-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+@@ -1907,8 +2727,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	psy_cfg_supply.num_supplicants = 1;
+ 
+ 	INIT_WORK(&battmgr->enable_work, qcom_battmgr_enable_worker);
++	INIT_WORK(&battmgr->kpfe_charge_work, qcom_battmgr_kpfe_charge_worker);
++	INIT_DELAYED_WORK(&battmgr->kpfe_charge_rearm_work,
++			  qcom_battmgr_kpfe_charge_rearm_worker);
+ 	mutex_init(&battmgr->lock);
+ 	init_completion(&battmgr->ack);
++	atomic_set(&battmgr->kpfe_service_gen, 0);
+ 
+ 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
+ 	if (match)
+@@ -1986,6 +2810,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	if (IS_ERR(battmgr->client))
+ 		return PTR_ERR(battmgr->client);
+ 
++	/* Drain all request workers before devres releases the GLINK client. */
++	ret = devm_add_action_or_reset(dev, qcom_battmgr_cancel_work, battmgr);
++	if (ret)
++		return ret;
++
+ 	pmic_glink_client_register(battmgr->client);
+ 
+ 	return 0;
+-- 
+2.53.0

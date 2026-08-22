@@ -1,0 +1,2090 @@
+From 7786713b10dd21ba743ebe296ca98013fdbe642f Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Sun, 16 Aug 2026 23:51:19 +0100
+Subject: [PATCH] power: supply: add KPFE dual-pump coordinator
+
+The KONKR Pocket FIT Elite has two parallel HL7139 charge pumps
+beside its Qualcomm firmware-controlled charging path. Add a board-specific
+coordinator that performs a guarded Qualcomm-to-pump hand-off and owns the
+pumps strictly as a pair.
+
+Expose exact manual slow and fast profiles. Slow retains the live-validated
+25 W, 3.0 A pump-input and 6.0 A battery-current targets with 27.5 W, 3.3 A
+and 6.6 A trips. Fast retains the live-validated 36 W, 4.7 A and 8.0 A
+targets with 40 W, 5.1 A and 8.2 A trips.
+
+Require an eligible online PD-PPS connection before profile selection and
+revalidate it at enable. Refuse disconnected pre-arming and remove the
+writable single-pump gate. Clear both profile and enable after unplug,
+suspend, PPS loss, bypass, a charge-limit or CV endpoint, the 90 percent
+pump ceiling, or any fault. Never restart a manual profile automatically.
+
+Keep measured Qualcomm USB-to-pump VBUS coherence, independent
+master/slave agreement, pump health and topology checks,
+bounded PPS control, temperature and SOC gates, and fail-closed Qualcomm
+rollback.
+
+Record every graceful manual-session endpoint with reason-specific values
+already read by the state machine, and expose the latched reason through a
+read-only sysfs attribute. This is diagnostic-only and does not alter any
+eligibility gate, limit, control target, or rollback path.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ .../konkr,pocket-fit-elite-charger.yaml       |   44 +
+ .../devicetree/bindings/vendor-prefixes.yaml  |    2 +
+ drivers/power/supply/Kconfig                  |   13 +
+ drivers/power/supply/Makefile                 |    1 +
+ drivers/power/supply/kpfe_charger.c           | 1941 +++++++++++++++++++
+ 5 files changed, 2001 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/power/supply/konkr,pocket-fit-elite-charger.yaml
+ create mode 100644 drivers/power/supply/kpfe_charger.c
+
+diff --git a/Documentation/devicetree/bindings/power/supply/konkr,pocket-fit-elite-charger.yaml b/Documentation/devicetree/bindings/power/supply/konkr,pocket-fit-elite-charger.yaml
+new file mode 100644
+index 0000000..3a5d77b
+--- /dev/null
++++ b/Documentation/devicetree/bindings/power/supply/konkr,pocket-fit-elite-charger.yaml
+@@ -0,0 +1,44 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/power/supply/konkr,pocket-fit-elite-charger.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: KONKR Pocket FIT Elite charge-pump coordinator
++
++maintainers:
++  - mrdidit <26687854+mrdidit@users.noreply.github.com>
++
++description: |
++  The KONKR Pocket FIT Elite uses a Qualcomm firmware-controlled charger and
++  two HL7139 switched-capacitor charge pumps.  The coordinator owns the safe
++  hand-off between the normal charger and the paired external pumps.
++
++properties:
++  compatible:
++    const: konkr,pocket-fit-elite-charger
++
++  master-charge-pump:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the master HL7139 charge pump.
++
++  slave-charge-pump:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description: Phandle to the slave HL7139 charge pump.
++
++required:
++  - compatible
++  - master-charge-pump
++  - slave-charge-pump
++
++additionalProperties: false
++
++examples:
++  - |
++    charger-coordinator {
++        compatible = "konkr,pocket-fit-elite-charger";
++        master-charge-pump = <&hl7139_master>;
++        slave-charge-pump = <&hl7139_slave>;
++    };
++
++...
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 3cb418f..72ab00d 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -899,6 +899,8 @@ patternProperties:
+     description: Kobol Innovations Pte. Ltd.
+   "^koe,.*":
+     description: Kaohsiung Opto-Electronics Inc.
++  "^konkr,.*":
++    description: KONKR
+   "^kontron,.*":
+     description: Kontron S&T AG
+   "^kosagi,.*":
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 00f8599..70abb9c 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -849,6 +849,19 @@ config CHARGER_HL7139
+ 	  supports independently named master and slave instances.  It does not
+ 	  implement USB PD/PPS negotiation or a charging policy coordinator.
+ 
++config CHARGER_KPFE
++	tristate "KONKR Pocket FIT Elite charge-pump coordinator"
++	depends on OF
++	depends on POWER_SUPPLY
++	depends on BATTERY_QCOM_BATTMGR
++	depends on CHARGER_HL7139
++	help
++	  Say Y or M to enable the KONKR Pocket FIT Elite charging coordinator.
++	  It coordinates the Qualcomm PMIC charger, USB PD-PPS requests and the
++	  board's master/slave HL7139 charge pumps.  The coordinator probes in a
++	  disabled state and requires a new explicit userspace profile selection
++	  and enable after probe, cable removal, suspend, or any charging fault.
++
+ config CHARGER_BQ256XX
+ 	tristate "TI BQ256XX battery charger driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 6cdeceb..857cee7 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -106,6 +106,7 @@ obj-$(CONFIG_CHARGER_BQ257XX)	+= bq257xx_charger.o
+ obj-$(CONFIG_CHARGER_BQ25890)	+= bq25890_charger.o
+ obj-$(CONFIG_CHARGER_BQ25980)	+= bq25980_charger.o
+ obj-$(CONFIG_CHARGER_HL7139)	+= hl7139_charger.o
++obj-$(CONFIG_CHARGER_KPFE)	+= kpfe_charger.o
+ obj-$(CONFIG_CHARGER_BQ256XX)	+= bq256xx_charger.o
+ obj-$(CONFIG_CHARGER_RK817)	+= rk817_charger.o
+ obj-$(CONFIG_CHARGER_SMB347)	+= smb347-charger.o
+diff --git a/drivers/power/supply/kpfe_charger.c b/drivers/power/supply/kpfe_charger.c
+new file mode 100644
+index 0000000..1da871a
+--- /dev/null
++++ b/drivers/power/supply/kpfe_charger.c
+@@ -0,0 +1,1941 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KONKR Pocket FIT Elite dual-HL7139 charging coordinator
++ *
++ * The state machine is derived from the KPFE stock Android ts_charger driver.
++ * The validated 25 W slow and 36 W fast profiles always use both pumps.  A
++ * profile must be selected and enabled explicitly on every eligible cable
++ * connection; it is never armed while disconnected or restarted implicitly.
++ */
++
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeup.h>
++#include <linux/power_supply.h>
++#include <linux/workqueue.h>
++
++#define KPFE_POLL_MS			500
++#define KPFE_TRANSITION_MS		125
++#define KPFE_RESTORE_RETRY_MS		5000
++#define KPFE_RESTORE_MAX_ATTEMPTS	2
++#define KPFE_NORMAL_OFF_TIMEOUT_MS	8000
++#define KPFE_PPS_REFRESH_MS		8000
++
++#define KPFE_PPS_MIN_UV			5000000
++#define KPFE_PPS_MAX_UV			11000000
++#define KPFE_PPS_STEP_UV		20000
++#define KPFE_INITIAL_DELTA_UV		500000
++#define KPFE_TARGET_DELTA_UV		1450000
++
++#define KPFE_NORMAL_DISABLE_UA		13000
++#define KPFE_NORMAL_MAX_UA		5000000
++#define KPFE_NORMAL_OFF_VERIFY_UA	100000
++
++#define KPFE_BATTERY_CURRENT_BUFFER_UA	100000
++
++#define KPFE_CV_EXIT_UV			4300000
++#define KPFE_CV_REGULATION_UV		4380000
++#define KPFE_MIN_BATTERY_UV		3000000
++#define KPFE_CV_TERMINATION_CURRENT_UA	500000
++#define KPFE_CV_TERMINATION_SAMPLES	6
++#define KPFE_MAX_SOC			90
++#define KPFE_HOT_TEMP_DECIC		500
++#define KPFE_COLD_TEMP_DECIC		0
++
++/*
++ * Stock Android dual-pump captures showed that the requested PPS voltage is
++ * not the pump input voltage under load.  Compare the measured Qualcomm USB
++ * voltage with each pump instead.  The 750 mV physical-path limit is retained
++ * from the guarded prototype.
++ */
++#define KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV	750000
++
++/*
++ * Across 284 stock Android dual-pump samples the largest master/slave VBUS
++ * difference was 48 mV (32 mV at or above 35 W).  Twice the observed maximum,
++ * rounded up to the 20 mV PPS step, gives a 100 mV validation limit.
++ */
++#define KPFE_PUMP_PAIR_VBUS_TOLERANCE_UV	100000
++
++enum kpfe_charge_profile {
++	KPFE_PROFILE_NORMAL,
++	KPFE_PROFILE_SLOW,
++	KPFE_PROFILE_FAST,
++	KPFE_PROFILE_COUNT,
++};
++
++struct kpfe_charge_limits {
++	int target_power_uw;
++	int target_pump_current_ua;
++	int target_battery_current_ua;
++	int trip_power_uw;
++	int trip_pump_current_ua;
++	int trip_battery_current_ua;
++};
++
++static const char *const kpfe_profile_names[] = {
++	[KPFE_PROFILE_NORMAL] = "normal",
++	[KPFE_PROFILE_SLOW] = "slow",
++	[KPFE_PROFILE_FAST] = "fast",
++};
++
++static const struct kpfe_charge_limits kpfe_profile_limits[] = {
++	[KPFE_PROFILE_SLOW] = {
++		.target_power_uw = 25000000,
++		.target_pump_current_ua = 3000000,
++		.target_battery_current_ua = 6000000,
++		.trip_power_uw = 27500000,
++		.trip_pump_current_ua = 3300000,
++		.trip_battery_current_ua = 6600000,
++	},
++	[KPFE_PROFILE_FAST] = {
++		.target_power_uw = 36000000,
++		.target_pump_current_ua = 4700000,
++		.target_battery_current_ua = 8000000,
++		.trip_power_uw = 40000000,
++		.trip_pump_current_ua = 5100000,
++		.trip_battery_current_ua = 8200000,
++	},
++};
++
++enum kpfe_charge_state {
++	KPFE_STATE_IDLE,
++	KPFE_STATE_PUMP_INIT,
++	KPFE_STATE_PUMP,
++	KPFE_STATE_ERROR,
++};
++
++enum kpfe_end_reason {
++	KPFE_END_NONE,
++	KPFE_END_CABLE_REMOVED,
++	KPFE_END_SOURCE_OFFLINE,
++	KPFE_END_SOURCE_NOT_PPS,
++	KPFE_END_CHARGE_BEHAVIOUR,
++	KPFE_END_SOC_LIMIT,
++	KPFE_END_TEMP_COLD,
++	KPFE_END_TEMP_HOT,
++	KPFE_END_BATTERY_VBAT_ENTRY,
++	KPFE_END_BATTERY_VBAT_ACTIVE,
++	KPFE_END_PUMP_VBAT,
++	KPFE_END_CV_TAPER,
++	KPFE_END_MANUAL_DISABLE,
++	KPFE_END_SUSPEND,
++	KPFE_END_DRIVER_STOP,
++	KPFE_END_REASON_COUNT,
++};
++
++struct kpfe_endpoint {
++	enum kpfe_end_reason reason;
++	int usb_online;
++	int usb_type;
++	int charge_behaviour;
++	int capacity;
++	int configured_end;
++	int effective_end;
++	int temp;
++	int battery_voltage;
++	int master_vbat;
++	int slave_vbat;
++	int total_ibus;
++	unsigned int cv_samples;
++};
++
++struct kpfe_charger {
++	struct device *dev;
++	struct power_supply *battery;
++	struct power_supply *usb;
++	struct power_supply *master;
++	struct power_supply *slave;
++
++	struct notifier_block psy_nb;
++	struct delayed_work work;
++	/* Serializes state transitions and the complete hardware hand-off. */
++	struct mutex lock;
++
++	enum kpfe_charge_state state;
++	unsigned int init_phase;
++	unsigned int collapse_wait_ms;
++	unsigned int cv_count;
++	unsigned int restore_attempts;
++	unsigned long not_before;
++	unsigned long last_pps_write;
++	enum kpfe_charge_profile profile;
++	enum kpfe_end_reason last_end_reason;
++
++	int saved_input_limit_ua;
++	int requested_voltage_uv;
++	int last_error;
++
++	bool enabled;
++	bool stopping;
++	bool suspended;
++	bool handoff_active;
++	bool normal_restore_pending;
++	bool awake;
++};
++
++static const char *const kpfe_state_names[] = {
++	[KPFE_STATE_IDLE] = "idle",
++	[KPFE_STATE_PUMP_INIT] = "pump-init",
++	[KPFE_STATE_PUMP] = "pump",
++	[KPFE_STATE_ERROR] = "error",
++};
++
++static const char *const kpfe_end_reason_names[] = {
++	[KPFE_END_NONE] = "none",
++	[KPFE_END_CABLE_REMOVED] = "cable-removed",
++	[KPFE_END_SOURCE_OFFLINE] = "source-offline",
++	[KPFE_END_SOURCE_NOT_PPS] = "source-not-pps",
++	[KPFE_END_CHARGE_BEHAVIOUR] = "charge-behaviour",
++	[KPFE_END_SOC_LIMIT] = "soc-limit",
++	[KPFE_END_TEMP_COLD] = "temperature-cold",
++	[KPFE_END_TEMP_HOT] = "temperature-hot",
++	[KPFE_END_BATTERY_VBAT_ENTRY] = "battery-vbat-entry",
++	[KPFE_END_BATTERY_VBAT_ACTIVE] = "battery-vbat-active",
++	[KPFE_END_PUMP_VBAT] = "pump-vbat",
++	[KPFE_END_CV_TAPER] = "cv-taper",
++	[KPFE_END_MANUAL_DISABLE] = "manual-disable",
++	[KPFE_END_SUSPEND] = "suspend",
++	[KPFE_END_DRIVER_STOP] = "driver-stop",
++};
++
++static const struct kpfe_charge_limits *
++kpfe_get_profile_limits(struct kpfe_charger *charger)
++{
++	if (charger->profile <= KPFE_PROFILE_NORMAL ||
++	    charger->profile >= KPFE_PROFILE_COUNT)
++		return NULL;
++
++	return &kpfe_profile_limits[charger->profile];
++}
++
++static const char *kpfe_get_profile_name(enum kpfe_charge_profile profile)
++{
++	if ((unsigned int)profile >= KPFE_PROFILE_COUNT)
++		return "invalid";
++
++	return kpfe_profile_names[profile];
++}
++
++static const char *kpfe_get_end_reason_name(enum kpfe_end_reason reason)
++{
++	if ((unsigned int)reason >= KPFE_END_REASON_COUNT)
++		return "invalid";
++
++	return kpfe_end_reason_names[reason];
++}
++
++static void kpfe_record_end(struct kpfe_charger *charger,
++			    const struct kpfe_endpoint *endpoint)
++{
++	const char *profile = kpfe_get_profile_name(charger->profile);
++	const char *reason = kpfe_get_end_reason_name(endpoint->reason);
++	const char *state = kpfe_state_names[charger->state];
++
++	WRITE_ONCE(charger->last_end_reason, endpoint->reason);
++
++	switch (endpoint->reason) {
++	case KPFE_END_CABLE_REMOVED:
++	case KPFE_END_SOURCE_OFFLINE:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s usb_online=%d\n",
++			 profile, state, reason, endpoint->usb_online);
++		break;
++	case KPFE_END_SOURCE_NOT_PPS:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s usb_type=%d expected=%d\n",
++			 profile, state, reason, endpoint->usb_type,
++			 POWER_SUPPLY_USB_TYPE_PD_PPS);
++		break;
++	case KPFE_END_CHARGE_BEHAVIOUR:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s value=%d expected=%d\n",
++			 profile, state, reason, endpoint->charge_behaviour,
++			 POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
++		break;
++	case KPFE_END_SOC_LIMIT:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s capacity=%d configured_end=%d effective_end=%d hard_max=%d\n",
++			 profile, state, reason, endpoint->capacity,
++			 endpoint->configured_end, endpoint->effective_end,
++			 KPFE_MAX_SOC);
++		break;
++	case KPFE_END_TEMP_COLD:
++	case KPFE_END_TEMP_HOT:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s temp_decic=%d min_decic=%d max_decic=%d\n",
++			 profile, state, reason, endpoint->temp,
++			 KPFE_COLD_TEMP_DECIC, KPFE_HOT_TEMP_DECIC);
++		break;
++	case KPFE_END_BATTERY_VBAT_ENTRY:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s battery_uv=%d max_uv=%d\n",
++			 profile, state, reason, endpoint->battery_voltage,
++			 KPFE_CV_EXIT_UV);
++		break;
++	case KPFE_END_BATTERY_VBAT_ACTIVE:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s battery_uv=%d max_uv=%d\n",
++			 profile, state, reason, endpoint->battery_voltage,
++			 KPFE_CV_REGULATION_UV);
++		break;
++	case KPFE_END_PUMP_VBAT:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s master_uv=%d slave_uv=%d max_uv=%d\n",
++			 profile, state, reason, endpoint->master_vbat,
++			 endpoint->slave_vbat, KPFE_CV_REGULATION_UV);
++		break;
++	case KPFE_END_CV_TAPER:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s master_uv=%d slave_uv=%d exit_uv=%d total_ibus_ua=%d max_ua=%d samples=%u required=%d\n",
++			 profile, state, reason, endpoint->master_vbat,
++			 endpoint->slave_vbat, KPFE_CV_EXIT_UV,
++			 endpoint->total_ibus, KPFE_CV_TERMINATION_CURRENT_UA,
++			 endpoint->cv_samples, KPFE_CV_TERMINATION_SAMPLES);
++		break;
++	case KPFE_END_MANUAL_DISABLE:
++	case KPFE_END_SUSPEND:
++	case KPFE_END_DRIVER_STOP:
++		dev_info(charger->dev,
++			 "endpoint profile=%s state=%s reason=%s\n",
++			 profile, state, reason);
++		break;
++	case KPFE_END_NONE:
++	case KPFE_END_REASON_COUNT:
++		dev_warn(charger->dev,
++			 "session ended without a valid endpoint reason\n");
++		break;
++	}
++}
++
++static int kpfe_verify_vbus(struct kpfe_charger *charger, int requested_uv,
++			    bool require_requested_level,
++			    bool require_pair_match);
++
++static int kpfe_get_property(struct power_supply *psy,
++			     enum power_supply_property property, int *value)
++{
++	union power_supply_propval val;
++	int ret;
++
++	ret = power_supply_get_property(psy, property, &val);
++	if (!ret)
++		*value = val.intval;
++
++	return ret;
++}
++
++static int kpfe_set_property(struct power_supply *psy,
++			     enum power_supply_property property, int value)
++{
++	union power_supply_propval val = { .intval = value };
++
++	return power_supply_set_property(psy, property, &val);
++}
++
++static void kpfe_set_awake(struct kpfe_charger *charger, bool awake)
++{
++	if (charger->awake == awake)
++		return;
++
++	if (awake)
++		pm_stay_awake(charger->dev);
++	else
++		pm_relax(charger->dev);
++
++	charger->awake = awake;
++}
++
++static void kpfe_schedule(struct kpfe_charger *charger, unsigned int delay_ms)
++{
++	unsigned long delay = msecs_to_jiffies(delay_ms);
++
++	WRITE_ONCE(charger->not_before, jiffies + delay);
++	mod_delayed_work(system_wq, &charger->work, delay);
++}
++
++static int kpfe_set_pump(struct power_supply *pump, bool online)
++{
++	return kpfe_set_property(pump, POWER_SUPPLY_PROP_ONLINE, online);
++}
++
++static int kpfe_get_pump_online(struct power_supply *pump, int *online)
++{
++	return kpfe_get_property(pump, POWER_SUPPLY_PROP_ONLINE, online);
++}
++
++static int kpfe_check_pump_health(struct kpfe_charger *charger)
++{
++	int master_health;
++	int slave_health;
++	int ret;
++
++	ret = kpfe_get_property(charger->master, POWER_SUPPLY_PROP_HEALTH,
++				&master_health);
++	if (ret)
++		return ret;
++	ret = kpfe_get_property(charger->slave, POWER_SUPPLY_PROP_HEALTH,
++				&slave_health);
++	if (ret)
++		return ret;
++	if (master_health != POWER_SUPPLY_HEALTH_GOOD ||
++	    slave_health != POWER_SUPPLY_HEALTH_GOOD) {
++		dev_err(charger->dev,
++			"guard pump-health: master_health=%d slave_health=%d expected=%d\n",
++			master_health, slave_health,
++			POWER_SUPPLY_HEALTH_GOOD);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int kpfe_pumps_are_off(struct kpfe_charger *charger, bool *off)
++{
++	int master_online;
++	int slave_online;
++	int ret;
++
++	*off = false;
++	ret = kpfe_get_pump_online(charger->master, &master_online);
++	if (ret)
++		return ret;
++	ret = kpfe_get_pump_online(charger->slave, &slave_online);
++	if (ret)
++		return ret;
++
++	*off = !master_online && !slave_online;
++	return 0;
++}
++
++static int kpfe_set_pumps_reported(struct kpfe_charger *charger, bool online)
++{
++	return kpfe_set_property(charger->battery,
++				 POWER_SUPPLY_PROP_INPUT_POWER_LIMIT, online);
++}
++
++static int kpfe_disable_pumps(struct kpfe_charger *charger)
++{
++	int first_error = 0;
++	int online;
++	int ret;
++
++	ret = kpfe_set_pump(charger->slave, false);
++	if (ret && !first_error)
++		first_error = ret;
++
++	ret = kpfe_set_pump(charger->master, false);
++	if (ret && !first_error)
++		first_error = ret;
++
++	ret = kpfe_get_pump_online(charger->slave, &online);
++	if (ret && !first_error)
++		first_error = ret;
++	else if (!ret && online && !first_error)
++		first_error = -EIO;
++
++	ret = kpfe_get_pump_online(charger->master, &online);
++	if (ret && !first_error)
++		first_error = ret;
++	else if (!ret && online && !first_error)
++		first_error = -EIO;
++
++	if (first_error)
++		return first_error;
++
++	ret = kpfe_set_pumps_reported(charger, false);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static int kpfe_get_restore_limit(struct kpfe_charger *charger, int *limit)
++{
++	int ret;
++
++	ret = kpfe_get_property(charger->usb,
++				POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, limit);
++	if (ret)
++		return ret;
++
++	if (*limit <= KPFE_NORMAL_DISABLE_UA ||
++	    *limit > KPFE_NORMAL_MAX_UA) {
++		dev_err(charger->dev,
++			"guard restore-limit: value_ua=%d min_ua=%d max_ua=%d\n",
++			*limit, KPFE_NORMAL_DISABLE_UA + 1,
++			KPFE_NORMAL_MAX_UA);
++		return -ERANGE;
++	}
++
++	return 0;
++}
++
++static int kpfe_restore_normal(struct kpfe_charger *charger)
++{
++	bool restore_exhausted = false;
++	int restore_limit;
++	int result = 0;
++	int usb_online;
++	int usb_type;
++	int ret;
++
++	if (charger->handoff_active) {
++		dev_info(charger->dev, "restoring Qualcomm charging path\n");
++		charger->normal_restore_pending = true;
++		charger->handoff_active = false;
++	}
++	ret = kpfe_disable_pumps(charger);
++	if (ret)
++		return ret;
++	if (!charger->handoff_active && !charger->normal_restore_pending)
++		goto out;
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_ONLINE,
++				&usb_online);
++	if (ret)
++		return ret;
++
++	/* Preserve the restore across unplug and consume it on reconnect. */
++	if (!usb_online)
++		goto out;
++
++	if (charger->restore_attempts >= KPFE_RESTORE_MAX_ATTEMPTS)
++		restore_exhausted = true;
++	else
++		charger->restore_attempts++;
++
++	if (restore_exhausted) {
++		dev_err(charger->dev,
++			"normal charging restore attempts exhausted; leaving pumps disabled\n");
++		charger->normal_restore_pending = false;
++		result = -ETIMEDOUT;
++		goto out;
++	}
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_USB_TYPE,
++				&usb_type);
++	if (ret)
++		return ret;
++
++	if (!ret && usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS) {
++		ret = kpfe_set_property(charger->usb,
++					POWER_SUPPLY_PROP_VOLTAGE_NOW,
++					KPFE_PPS_MIN_UV);
++		if (ret)
++			return ret;
++
++		msleep(1000);
++		ret = kpfe_verify_vbus(charger, KPFE_PPS_MIN_UV, true, false);
++		if (ret)
++			return ret;
++	}
++
++	restore_limit = charger->saved_input_limit_ua;
++	ret = kpfe_get_restore_limit(charger, &restore_limit);
++	if (ret) {
++		restore_limit = charger->saved_input_limit_ua;
++		if (restore_limit <= KPFE_NORMAL_DISABLE_UA ||
++		    restore_limit > KPFE_NORMAL_MAX_UA)
++			return ret;
++	}
++
++	ret = kpfe_set_property(charger->usb,
++				POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++				restore_limit);
++	if (ret)
++		return ret;
++
++	charger->normal_restore_pending = false;
++	msleep(500);
++
++out:
++	charger->handoff_active = false;
++	charger->init_phase = 0;
++	charger->collapse_wait_ms = 0;
++	charger->requested_voltage_uv = 0;
++	charger->last_pps_write = 0;
++	charger->cv_count = 0;
++	if (!charger->normal_restore_pending)
++		charger->restore_attempts = 0;
++
++	return result;
++}
++
++static void kpfe_schedule_restore(struct kpfe_charger *charger, int error)
++{
++	int usb_online;
++	int ret;
++
++	if (error) {
++		kpfe_schedule(charger, KPFE_POLL_MS);
++		return;
++	}
++	if (!charger->normal_restore_pending)
++		return;
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_ONLINE,
++				&usb_online);
++	if (!ret && !usb_online)
++		return;
++
++	kpfe_schedule(charger, ret ? KPFE_POLL_MS :
++					 KPFE_RESTORE_RETRY_MS);
++}
++
++static int kpfe_read_end_limit(struct kpfe_charger *charger, int *soc_limit,
++			       int *configured_end)
++{
++	int value;
++	int ret;
++
++	ret = kpfe_get_property(charger->battery,
++				POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++				&value);
++	if (ret)
++		return ret;
++	if (value < 50 || value > 100) {
++		dev_err(charger->dev,
++			"guard charge-end-threshold: value=%d min=50 max=100\n",
++			value);
++		return -ERANGE;
++	}
++
++	*configured_end = value;
++	*soc_limit = min(value, KPFE_MAX_SOC);
++	return 0;
++}
++
++static int kpfe_is_eligible(struct kpfe_charger *charger, bool active,
++			    bool *eligible, struct kpfe_endpoint *endpoint)
++{
++	int charge_behaviour;
++	int configured_end;
++	int soc_limit;
++	int usb_online;
++	int usb_type;
++	int capacity;
++	int voltage;
++	int temp;
++	int ret;
++
++	*eligible = false;
++	*endpoint = (struct kpfe_endpoint) { .reason = KPFE_END_NONE };
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_ONLINE,
++				&usb_online);
++	if (ret)
++		return ret;
++	if (!usb_online) {
++		endpoint->reason = KPFE_END_SOURCE_OFFLINE;
++		endpoint->usb_online = usb_online;
++		return 0;
++	}
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_USB_TYPE,
++				&usb_type);
++	if (ret)
++		return ret;
++	if (usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS) {
++		endpoint->reason = KPFE_END_SOURCE_NOT_PPS;
++		endpoint->usb_type = usb_type;
++		return 0;
++	}
++
++	ret = kpfe_get_property(charger->battery,
++				POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++				&charge_behaviour);
++	if (ret)
++		return ret;
++	if (charge_behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
++		endpoint->reason = KPFE_END_CHARGE_BEHAVIOUR;
++		endpoint->charge_behaviour = charge_behaviour;
++		return 0;
++	}
++
++	ret = kpfe_get_property(charger->battery, POWER_SUPPLY_PROP_CAPACITY,
++				&capacity);
++	if (ret)
++		return ret;
++	if (capacity < 0 || capacity > 100) {
++		dev_err(charger->dev,
++			"guard battery-capacity: capacity=%d min=0 max=100\n",
++			capacity);
++		return -ERANGE;
++	}
++
++	ret = kpfe_read_end_limit(charger, &soc_limit, &configured_end);
++	if (ret)
++		return ret;
++	if (capacity >= soc_limit) {
++		endpoint->reason = KPFE_END_SOC_LIMIT;
++		endpoint->capacity = capacity;
++		endpoint->configured_end = configured_end;
++		endpoint->effective_end = soc_limit;
++		return 0;
++	}
++
++	ret = kpfe_get_property(charger->battery, POWER_SUPPLY_PROP_TEMP, &temp);
++	if (ret)
++		return ret;
++	if (temp < KPFE_COLD_TEMP_DECIC) {
++		endpoint->reason = KPFE_END_TEMP_COLD;
++		endpoint->temp = temp;
++		return 0;
++	}
++	if (temp > KPFE_HOT_TEMP_DECIC) {
++		endpoint->reason = KPFE_END_TEMP_HOT;
++		endpoint->temp = temp;
++		return 0;
++	}
++
++	ret = kpfe_get_property(charger->battery,
++				POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
++	if (ret)
++		return ret;
++	if (voltage < KPFE_MIN_BATTERY_UV) {
++		dev_err(charger->dev,
++			"guard battery-voltage-low: value_uv=%d min_uv=%d\n",
++			voltage, KPFE_MIN_BATTERY_UV);
++		return -ERANGE;
++	}
++
++	if (active) {
++		if (voltage > KPFE_CV_REGULATION_UV) {
++			endpoint->reason = KPFE_END_BATTERY_VBAT_ACTIVE;
++			endpoint->battery_voltage = voltage;
++			return 0;
++		}
++	} else if (voltage > KPFE_CV_EXIT_UV) {
++		endpoint->reason = KPFE_END_BATTERY_VBAT_ENTRY;
++		endpoint->battery_voltage = voltage;
++		return 0;
++	}
++
++	*eligible = true;
++	return 0;
++}
++
++static int kpfe_read_pump_voltage(struct power_supply *pump, int *voltage)
++{
++	return kpfe_get_property(pump,
++				 POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++				 voltage);
++}
++
++static int kpfe_verify_vbus(struct kpfe_charger *charger, int requested_uv,
++			    bool require_requested_level,
++			    bool require_pair_match)
++{
++	int master_pair_delta_uv;
++	int master_delta_uv;
++	int master_vbus;
++	int slave_delta_uv;
++	int slave_vbus;
++	int usb_delta_uv;
++	int usb_vbus;
++	int ret;
++
++	if (requested_uv < KPFE_PPS_MIN_UV ||
++	    requested_uv > KPFE_PPS_MAX_UV) {
++		dev_err(charger->dev,
++			"guard requested-vbus-range: requested_uv=%d min_uv=%d max_uv=%d\n",
++			requested_uv, KPFE_PPS_MIN_UV, KPFE_PPS_MAX_UV);
++		return -EINVAL;
++	}
++
++	ret = kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_VOLTAGE_NOW,
++				&usb_vbus);
++	if (ret)
++		return ret;
++
++	ret = kpfe_get_property(charger->master, POWER_SUPPLY_PROP_VOLTAGE_NOW,
++				&master_vbus);
++	if (ret)
++		return ret;
++
++	ret = kpfe_get_property(charger->slave, POWER_SUPPLY_PROP_VOLTAGE_NOW,
++				&slave_vbus);
++	if (ret)
++		return ret;
++
++	if (require_requested_level) {
++		usb_delta_uv = abs(usb_vbus - requested_uv);
++		master_delta_uv = abs(master_vbus - requested_uv);
++		slave_delta_uv = abs(slave_vbus - requested_uv);
++		if (usb_delta_uv > KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV ||
++		    master_delta_uv > KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV ||
++		    slave_delta_uv > KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV) {
++			dev_err(charger->dev,
++				"guard requested-vbus-level: requested_uv=%d usb_uv=%d usb_delta_uv=%d master_uv=%d master_delta_uv=%d slave_uv=%d slave_delta_uv=%d tolerance_uv=%d\n",
++				requested_uv, usb_vbus, usb_delta_uv, master_vbus,
++				master_delta_uv, slave_vbus, slave_delta_uv,
++				KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV);
++			return -ERANGE;
++		}
++	} else if (usb_vbus < KPFE_PPS_MIN_UV ||
++		   usb_vbus > KPFE_PPS_MAX_UV ||
++		   master_vbus < KPFE_PPS_MIN_UV ||
++		   master_vbus > KPFE_PPS_MAX_UV ||
++		   slave_vbus < KPFE_PPS_MIN_UV ||
++		   slave_vbus > KPFE_PPS_MAX_UV) {
++		dev_err(charger->dev,
++			"guard measured-vbus-range: requested_uv=%d usb_uv=%d master_uv=%d slave_uv=%d min_uv=%d max_uv=%d\n",
++			requested_uv, usb_vbus, master_vbus, slave_vbus,
++			KPFE_PPS_MIN_UV, KPFE_PPS_MAX_UV);
++		return -ERANGE;
++	}
++
++	master_delta_uv = abs(master_vbus - usb_vbus);
++	slave_delta_uv = abs(slave_vbus - usb_vbus);
++	if (master_delta_uv > KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV ||
++	    slave_delta_uv > KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV) {
++		dev_err(charger->dev,
++			"guard source-pump-vbus-coherence: requested_uv=%d usb_uv=%d master_uv=%d master_delta_uv=%d slave_uv=%d slave_delta_uv=%d tolerance_uv=%d\n",
++			requested_uv, usb_vbus, master_vbus, master_delta_uv,
++			slave_vbus, slave_delta_uv,
++			KPFE_SOURCE_PUMP_VBUS_TOLERANCE_UV);
++		return -ERANGE;
++	}
++
++	master_pair_delta_uv = abs(master_vbus - slave_vbus);
++	if (require_pair_match &&
++	    master_pair_delta_uv > KPFE_PUMP_PAIR_VBUS_TOLERANCE_UV) {
++		dev_err(charger->dev,
++			"guard pump-pair-vbus-coherence: requested_uv=%d usb_uv=%d master_uv=%d slave_uv=%d pair_delta_uv=%d tolerance_uv=%d\n",
++			requested_uv, usb_vbus, master_vbus, slave_vbus,
++			master_pair_delta_uv,
++			KPFE_PUMP_PAIR_VBUS_TOLERANCE_UV);
++		return -ERANGE;
++	}
++
++	return 0;
++}
++
++static int kpfe_check_initial_current(struct kpfe_charger *charger,
++				      int input_current_ua)
++{
++	const struct kpfe_charge_limits *limits;
++	s64 input_power_uw;
++	int battery_current_ua;
++	int input_voltage_uv;
++	int ret;
++
++	limits = kpfe_get_profile_limits(charger);
++	if (!limits)
++		return -EINVAL;
++
++	if (input_current_ua < 0 ||
++	    input_current_ua > limits->target_pump_current_ua) {
++		dev_err(charger->dev,
++			"guard initial-pump-current: profile=%s value_ua=%d min_ua=0 max_ua=%d\n",
++			kpfe_get_profile_name(charger->profile), input_current_ua,
++			limits->target_pump_current_ua);
++		return -ERANGE;
++	}
++
++	ret = kpfe_get_property(charger->master,
++				POWER_SUPPLY_PROP_VOLTAGE_NOW,
++				&input_voltage_uv);
++	if (ret)
++		return ret;
++
++	input_power_uw = div_s64((s64)input_voltage_uv * input_current_ua,
++				 1000000);
++	if (input_power_uw > limits->target_power_uw) {
++		dev_err(charger->dev,
++			"guard initial-input-power: profile=%s value_uw=%lld max_uw=%d vbus_uv=%d ibus_ua=%d\n",
++			kpfe_get_profile_name(charger->profile), input_power_uw,
++			limits->target_power_uw, input_voltage_uv,
++			input_current_ua);
++		return -ERANGE;
++	}
++
++	ret = kpfe_get_property(charger->battery,
++				POWER_SUPPLY_PROP_CURRENT_NOW,
++				&battery_current_ua);
++	if (ret)
++		return ret;
++	if (battery_current_ua > limits->target_battery_current_ua) {
++		dev_err(charger->dev,
++			"guard initial-battery-current: profile=%s value_ua=%d max_ua=%d\n",
++			kpfe_get_profile_name(charger->profile),
++			battery_current_ua,
++			limits->target_battery_current_ua);
++		return -ERANGE;
++	}
++
++	return 0;
++}
++
++static int kpfe_finish_pump_init(struct kpfe_charger *charger)
++{
++	int ret;
++
++	ret = kpfe_set_pumps_reported(charger, true);
++	if (ret)
++		return ret;
++
++	charger->init_phase = 0;
++	charger->collapse_wait_ms = 0;
++	dev_info(charger->dev,
++		 "dual-pump %s charging active at %d uV\n",
++		 kpfe_get_profile_name(charger->profile),
++		 charger->requested_voltage_uv);
++
++	return 2;
++}
++
++static int kpfe_pump_init_step(struct kpfe_charger *charger,
++			       struct kpfe_endpoint *endpoint)
++{
++	const struct kpfe_charge_limits *limits;
++	bool eligible;
++	int master_online;
++	int slave_online;
++	int master_vbat;
++	int slave_vbat;
++	int master_ibus;
++	int slave_ibus;
++	int usb_current;
++	int voltage;
++	int ret;
++
++	limits = kpfe_get_profile_limits(charger);
++	if (!limits)
++		return -EINVAL;
++
++	ret = kpfe_is_eligible(charger, false, &eligible, endpoint);
++	if (ret)
++		return ret;
++	if (!eligible)
++		return 1;
++	ret = kpfe_check_pump_health(charger);
++	if (ret)
++		return ret;
++
++	switch (charger->init_phase) {
++	case 0:
++		ret = kpfe_get_restore_limit(charger,
++					     &charger->saved_input_limit_ua);
++		if (ret)
++			return ret;
++
++		ret = kpfe_disable_pumps(charger);
++		if (ret)
++			return ret;
++
++		/* A failed request may still have reached the remote firmware. */
++		charger->handoff_active = true;
++		ret = kpfe_set_property(charger->usb,
++					POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++					KPFE_NORMAL_DISABLE_UA);
++		if (ret)
++			return ret;
++
++		charger->collapse_wait_ms = 0;
++		charger->init_phase = 1;
++		dev_info(charger->dev,
++			 "normal charger inhibited; waiting for input-current collapse\n");
++		kpfe_schedule(charger, KPFE_POLL_MS);
++		return 0;
++	case 1:
++		ret = kpfe_get_property(charger->usb,
++					POWER_SUPPLY_PROP_CURRENT_NOW,
++					&usb_current);
++		if (ret)
++			return ret;
++
++		if (usb_current > KPFE_NORMAL_OFF_VERIFY_UA) {
++			charger->collapse_wait_ms += KPFE_POLL_MS;
++			if (charger->collapse_wait_ms >=
++			    KPFE_NORMAL_OFF_TIMEOUT_MS) {
++				dev_err(charger->dev,
++					"guard normal-current-collapse-timeout: usb_current_ua=%d verify_ua=%d elapsed_ms=%u timeout_ms=%d\n",
++					usb_current, KPFE_NORMAL_OFF_VERIFY_UA,
++					charger->collapse_wait_ms,
++					KPFE_NORMAL_OFF_TIMEOUT_MS);
++				return -ETIMEDOUT;
++			}
++
++			kpfe_schedule(charger, KPFE_POLL_MS);
++			return 0;
++		}
++
++		ret = kpfe_read_pump_voltage(charger->master, &master_vbat);
++		if (ret)
++			return ret;
++		ret = kpfe_read_pump_voltage(charger->slave, &slave_vbat);
++		if (ret)
++			return ret;
++		if (master_vbat < KPFE_MIN_BATTERY_UV ||
++		    master_vbat > KPFE_CV_REGULATION_UV ||
++		    slave_vbat < KPFE_MIN_BATTERY_UV ||
++		    slave_vbat > KPFE_CV_REGULATION_UV) {
++			dev_err(charger->dev,
++				"guard initial-pump-vbat: master_uv=%d slave_uv=%d min_uv=%d max_uv=%d\n",
++				master_vbat, slave_vbat, KPFE_MIN_BATTERY_UV,
++				KPFE_CV_REGULATION_UV);
++			return -ERANGE;
++		}
++
++		/*
++		 * Both HL7139s and qcom-battmgr expose per-cell-equivalent VBAT
++		 * on KPFE, despite the physical two-cell pack.  This is also the
++		 * voltage convention used by the stock Android coordinator.
++		 */
++		voltage = 2 * max(master_vbat, slave_vbat) +
++			KPFE_INITIAL_DELTA_UV;
++		voltage = roundup(max(voltage, KPFE_PPS_MIN_UV),
++				  KPFE_PPS_STEP_UV);
++		if (voltage > KPFE_PPS_MAX_UV) {
++			dev_err(charger->dev,
++				"guard initial-requested-vbus: requested_uv=%d max_uv=%d master_vbat_uv=%d slave_vbat_uv=%d\n",
++				voltage, KPFE_PPS_MAX_UV, master_vbat,
++				slave_vbat);
++			return -ERANGE;
++		}
++
++		ret = kpfe_set_property(charger->usb,
++					POWER_SUPPLY_PROP_VOLTAGE_NOW, voltage);
++		if (ret)
++			return ret;
++
++		charger->requested_voltage_uv = voltage;
++		charger->last_pps_write = jiffies;
++		charger->init_phase = 2;
++		dev_info(charger->dev,
++			 "input collapsed; requested initial PPS voltage %d uV\n",
++			 voltage);
++		kpfe_schedule(charger, KPFE_POLL_MS);
++		return 0;
++	case 2:
++		ret = kpfe_verify_vbus(charger,
++				       charger->requested_voltage_uv, false, false);
++		if (ret)
++			return ret;
++
++		ret = kpfe_set_pump(charger->master, true);
++		if (ret)
++			return ret;
++
++		charger->init_phase = 3;
++		dev_info(charger->dev, "PPS VBUS verified; enabled master pump\n");
++		kpfe_schedule(charger, KPFE_TRANSITION_MS);
++		return 0;
++	case 3:
++		ret = kpfe_get_pump_online(charger->master, &master_online);
++		if (ret)
++			return ret;
++		if (!master_online) {
++			dev_err(charger->dev,
++				"guard initial-master-online: master_online=%d expected=1\n",
++				master_online);
++			return -EIO;
++		}
++
++		ret = kpfe_get_property(charger->master,
++					POWER_SUPPLY_PROP_CURRENT_NOW,
++					&master_ibus);
++		if (ret)
++			return ret;
++
++		ret = kpfe_verify_vbus(charger,
++				       charger->requested_voltage_uv, false, false);
++		if (ret)
++			return ret;
++		ret = kpfe_check_initial_current(charger, master_ibus);
++		if (ret)
++			return ret;
++
++		ret = kpfe_set_pump(charger->slave, true);
++		if (ret)
++			return ret;
++
++		charger->init_phase = 4;
++		dev_info(charger->dev, "master pump verified; enabled slave pump\n");
++		kpfe_schedule(charger, KPFE_TRANSITION_MS);
++		return 0;
++	case 4:
++		ret = kpfe_get_pump_online(charger->master, &master_online);
++		if (ret)
++			return ret;
++		ret = kpfe_get_pump_online(charger->slave, &slave_online);
++		if (ret)
++			return ret;
++		if (!master_online || !slave_online) {
++			dev_err(charger->dev,
++				"guard initial-pump-online: master_online=%d slave_online=%d expected=1/1\n",
++				master_online, slave_online);
++			return -EIO;
++		}
++
++		ret = kpfe_get_property(charger->master,
++					POWER_SUPPLY_PROP_CURRENT_NOW,
++					&master_ibus);
++		if (ret)
++			return ret;
++		ret = kpfe_get_property(charger->slave,
++					POWER_SUPPLY_PROP_CURRENT_NOW,
++					&slave_ibus);
++		if (ret)
++			return ret;
++		if (master_ibus < 0 || slave_ibus < 0 ||
++		    master_ibus + slave_ibus >
++					limits->target_pump_current_ua) {
++			dev_err(charger->dev,
++				"guard initial-combined-pump-current: profile=%s master_ua=%d slave_ua=%d total_ua=%d min_ua=0 max_ua=%d\n",
++				kpfe_get_profile_name(charger->profile),
++				master_ibus, slave_ibus, master_ibus + slave_ibus,
++				limits->target_pump_current_ua);
++			return -ERANGE;
++		}
++
++		ret = kpfe_verify_vbus(charger,
++				       charger->requested_voltage_uv, false, true);
++		if (ret)
++			return ret;
++		ret = kpfe_check_initial_current(charger,
++						 master_ibus + slave_ibus);
++		if (ret)
++			return ret;
++
++		return kpfe_finish_pump_init(charger);
++	default:
++		return -EINVAL;
++	}
++}
++
++static int kpfe_regulate(struct kpfe_charger *charger,
++			 struct kpfe_endpoint *endpoint)
++{
++	const struct kpfe_charge_limits *limits;
++	bool eligible;
++	s64 input_power_uw;
++	int master_online;
++	int slave_online;
++	int master_ibus;
++	int slave_ibus;
++	int battery_current;
++	int battery_voltage;
++	int master_battery_voltage;
++	int slave_battery_voltage;
++	int master_vbus;
++	int total_ibus;
++	int target_voltage;
++	int minimum_voltage;
++	int next_voltage;
++	int ret;
++
++	limits = kpfe_get_profile_limits(charger);
++	if (!limits)
++		return -EINVAL;
++
++	ret = kpfe_is_eligible(charger, true, &eligible, endpoint);
++	if (ret)
++		return ret;
++	if (!eligible)
++		return 1;
++
++	ret = kpfe_get_pump_online(charger->master, &master_online);
++	if (ret)
++		return ret;
++	ret = kpfe_get_pump_online(charger->slave, &slave_online);
++	if (ret)
++		return ret;
++	if (!master_online || !slave_online) {
++		dev_err(charger->dev,
++			"guard pump-topology: expected=1/1 master_online=%d slave_online=%d\n",
++			master_online, slave_online);
++		return -EIO;
++	}
++	ret = kpfe_check_pump_health(charger);
++	if (ret)
++		return ret;
++
++	ret = kpfe_verify_vbus(charger, charger->requested_voltage_uv, false,
++			       true);
++	if (ret)
++		return ret;
++
++	ret = kpfe_get_property(charger->master,
++				POWER_SUPPLY_PROP_CURRENT_NOW, &master_ibus);
++	if (ret)
++		return ret;
++	ret = kpfe_get_property(charger->slave,
++				POWER_SUPPLY_PROP_CURRENT_NOW, &slave_ibus);
++	if (ret)
++		return ret;
++	if (master_ibus < 0 || slave_ibus < 0) {
++		dev_err(charger->dev,
++			"guard pump-current-negative: master_ua=%d slave_ua=%d\n",
++			master_ibus, slave_ibus);
++		return -ERANGE;
++	}
++	total_ibus = master_ibus + slave_ibus;
++	ret = kpfe_get_property(charger->master,
++				POWER_SUPPLY_PROP_VOLTAGE_NOW, &master_vbus);
++	if (ret)
++		return ret;
++	if (master_vbus < KPFE_PPS_MIN_UV ||
++	    master_vbus > KPFE_PPS_MAX_UV) {
++		dev_err(charger->dev,
++			"guard measured-vbus-range: master_uv=%d min_uv=%d max_uv=%d\n",
++			master_vbus, KPFE_PPS_MIN_UV, KPFE_PPS_MAX_UV);
++		return -ERANGE;
++	}
++
++	ret = kpfe_read_pump_voltage(charger->master, &master_battery_voltage);
++	if (ret)
++		return ret;
++	ret = kpfe_read_pump_voltage(charger->slave, &slave_battery_voltage);
++	if (ret)
++		return ret;
++	if (master_battery_voltage < KPFE_MIN_BATTERY_UV ||
++	    slave_battery_voltage < KPFE_MIN_BATTERY_UV) {
++		dev_err(charger->dev,
++			"guard pump-vbat-low: master_uv=%d slave_uv=%d min_uv=%d\n",
++			master_battery_voltage, slave_battery_voltage,
++			KPFE_MIN_BATTERY_UV);
++		return -ERANGE;
++	}
++	battery_voltage = max(master_battery_voltage, slave_battery_voltage);
++	if (battery_voltage > KPFE_CV_REGULATION_UV) {
++		endpoint->reason = KPFE_END_PUMP_VBAT;
++		endpoint->master_vbat = master_battery_voltage;
++		endpoint->slave_vbat = slave_battery_voltage;
++		return 1;
++	}
++
++	ret = kpfe_get_property(charger->battery,
++				POWER_SUPPLY_PROP_CURRENT_NOW, &battery_current);
++	if (ret)
++		return ret;
++	if (battery_current < 0) {
++		dev_err(charger->dev,
++			"guard battery-current-negative: value_ua=%d\n",
++			battery_current);
++		return -ERANGE;
++	}
++
++	input_power_uw = div_s64((s64)master_vbus * total_ibus, 1000000);
++	if (total_ibus > limits->trip_pump_current_ua ||
++	    battery_current > limits->trip_battery_current_ua ||
++	    input_power_uw > limits->trip_power_uw) {
++		dev_err(charger->dev,
++			"guard hard-trip: profile=%s input_power_uw=%lld max_power_uw=%d total_ibus_ua=%d max_ibus_ua=%d battery_current_ua=%d max_battery_ua=%d master_vbus_uv=%d\n",
++			kpfe_get_profile_name(charger->profile), input_power_uw,
++			limits->trip_power_uw, total_ibus,
++			limits->trip_pump_current_ua, battery_current,
++			limits->trip_battery_current_ua, master_vbus);
++		return -ERANGE;
++	}
++
++	if (battery_voltage > KPFE_CV_EXIT_UV &&
++	    total_ibus < KPFE_CV_TERMINATION_CURRENT_UA) {
++		charger->cv_count++;
++	} else {
++		charger->cv_count = 0;
++	}
++	if (charger->cv_count >= KPFE_CV_TERMINATION_SAMPLES) {
++		endpoint->reason = KPFE_END_CV_TAPER;
++		endpoint->master_vbat = master_battery_voltage;
++		endpoint->slave_vbat = slave_battery_voltage;
++		endpoint->total_ibus = total_ibus;
++		endpoint->cv_samples = charger->cv_count;
++		return 1;
++	}
++
++	target_voltage = 2 * battery_voltage + KPFE_TARGET_DELTA_UV;
++	target_voltage = rounddown(min(target_voltage, KPFE_PPS_MAX_UV),
++				   KPFE_PPS_STEP_UV);
++	minimum_voltage = roundup(2 * battery_voltage + KPFE_PPS_STEP_UV,
++				  KPFE_PPS_STEP_UV);
++	minimum_voltage = max(minimum_voltage, KPFE_PPS_MIN_UV);
++
++	next_voltage = charger->requested_voltage_uv;
++	if (total_ibus >= limits->target_pump_current_ua ||
++	    battery_current >= limits->target_battery_current_ua ||
++	    input_power_uw >= limits->target_power_uw ||
++	    battery_voltage >= KPFE_CV_REGULATION_UV) {
++		if (next_voltage > minimum_voltage)
++			next_voltage = max(next_voltage - KPFE_PPS_STEP_UV,
++					   minimum_voltage);
++	} else if (battery_current < limits->target_battery_current_ua -
++				  KPFE_BATTERY_CURRENT_BUFFER_UA &&
++		   next_voltage < target_voltage) {
++		next_voltage = min(next_voltage + KPFE_PPS_STEP_UV,
++				   target_voltage);
++	}
++
++	if (next_voltage != charger->requested_voltage_uv ||
++	    time_is_before_jiffies(charger->last_pps_write +
++				   msecs_to_jiffies(KPFE_PPS_REFRESH_MS))) {
++		ret = kpfe_set_property(charger->usb,
++					POWER_SUPPLY_PROP_VOLTAGE_NOW,
++					next_voltage);
++		if (ret)
++			return ret;
++
++		charger->requested_voltage_uv = next_voltage;
++		charger->last_pps_write = jiffies;
++	}
++
++	return 0;
++}
++
++static void kpfe_enter_error(struct kpfe_charger *charger, int error)
++{
++	dev_err(charger->dev, "charging state %s failed: %d\n",
++		kpfe_state_names[charger->state], error);
++	charger->last_error = error;
++	charger->enabled = false;
++	charger->profile = KPFE_PROFILE_NORMAL;
++	charger->state = KPFE_STATE_ERROR;
++	kpfe_schedule(charger, 0);
++}
++
++static void kpfe_end_manual_session(struct kpfe_charger *charger,
++				    const struct kpfe_endpoint *endpoint)
++{
++	const char *profile = kpfe_get_profile_name(charger->profile);
++	const char *reason = kpfe_get_end_reason_name(endpoint->reason);
++	int ret;
++
++	kpfe_record_end(charger, endpoint);
++	charger->enabled = false;
++	charger->profile = KPFE_PROFILE_NORMAL;
++	ret = kpfe_restore_normal(charger);
++	if (ret) {
++		charger->last_error = ret;
++		charger->state = KPFE_STATE_ERROR;
++		kpfe_set_awake(charger, true);
++	} else {
++		charger->last_error = 0;
++		charger->state = KPFE_STATE_IDLE;
++		kpfe_set_awake(charger, false);
++	}
++
++	dev_info(charger->dev,
++		 "%s session ended (%s); manual re-enable required\n",
++		 profile, reason);
++	kpfe_schedule_restore(charger, ret);
++}
++
++static void kpfe_work(struct work_struct *work)
++{
++	struct kpfe_charger *charger =
++		container_of(to_delayed_work(work), struct kpfe_charger, work);
++	unsigned long not_before = READ_ONCE(charger->not_before);
++	struct kpfe_endpoint endpoint;
++	bool eligible;
++	bool pumps_off;
++	int usb_online;
++	int ret;
++
++	if (time_before(jiffies, not_before)) {
++		mod_delayed_work(system_wq, &charger->work,
++				 not_before - jiffies);
++		return;
++	}
++
++	mutex_lock(&charger->lock);
++
++	if (charger->stopping || charger->suspended) {
++		mutex_unlock(&charger->lock);
++		return;
++	}
++	if ((charger->enabled ||
++	     charger->profile != KPFE_PROFILE_NORMAL) &&
++	    !kpfe_get_property(charger->usb, POWER_SUPPLY_PROP_ONLINE,
++			       &usb_online) &&
++	    !usb_online) {
++		endpoint = (struct kpfe_endpoint) {
++			.reason = KPFE_END_CABLE_REMOVED,
++			.usb_online = usb_online,
++		};
++		kpfe_end_manual_session(charger, &endpoint);
++		mutex_unlock(&charger->lock);
++		return;
++	}
++	if (charger->normal_restore_pending) {
++		ret = kpfe_restore_normal(charger);
++		if (ret) {
++			charger->last_error = ret;
++			kpfe_set_awake(charger, true);
++		} else {
++			kpfe_set_awake(charger, false);
++		}
++		if (charger->normal_restore_pending) {
++			kpfe_schedule_restore(charger, ret);
++		} else if (charger->enabled ||
++			   charger->state == KPFE_STATE_ERROR) {
++			kpfe_set_awake(charger, false);
++			kpfe_schedule(charger,
++				      charger->enabled ? KPFE_POLL_MS : 0);
++		} else {
++			kpfe_set_awake(charger, false);
++		}
++		mutex_unlock(&charger->lock);
++		return;
++	}
++	if (!charger->enabled && charger->state != KPFE_STATE_ERROR) {
++		if (charger->profile != KPFE_PROFILE_NORMAL) {
++			ret = kpfe_is_eligible(charger, false, &eligible,
++					       &endpoint);
++			if (!ret && eligible)
++				ret = kpfe_check_pump_health(charger);
++			if (!ret && eligible) {
++				ret = kpfe_pumps_are_off(charger, &pumps_off);
++				if (!ret && !pumps_off)
++					ret = -EBUSY;
++			}
++			if (ret || !eligible) {
++				dev_info(charger->dev,
++					 "%s selection cleared before enable; source or pump readiness changed\n",
++					 kpfe_get_profile_name(charger->profile));
++				charger->profile = KPFE_PROFILE_NORMAL;
++				if (ret)
++					charger->last_error = ret;
++			}
++		}
++		mutex_unlock(&charger->lock);
++		return;
++	}
++
++	switch (charger->state) {
++	case KPFE_STATE_IDLE:
++		ret = kpfe_is_eligible(charger, false, &eligible, &endpoint);
++		if (ret) {
++			kpfe_enter_error(charger, ret);
++			break;
++		}
++		if (!eligible) {
++			kpfe_end_manual_session(charger, &endpoint);
++			break;
++		}
++
++		kpfe_set_awake(charger, true);
++		charger->state = KPFE_STATE_PUMP_INIT;
++		charger->init_phase = 0;
++		kpfe_schedule(charger, 0);
++		break;
++	case KPFE_STATE_PUMP_INIT:
++		ret = kpfe_pump_init_step(charger, &endpoint);
++		if (ret < 0) {
++			kpfe_enter_error(charger, ret);
++		} else if (ret == 1) {
++			kpfe_end_manual_session(charger, &endpoint);
++		} else if (ret == 2) {
++			charger->state = KPFE_STATE_PUMP;
++			charger->last_error = 0;
++			kpfe_schedule(charger, KPFE_POLL_MS);
++		}
++		break;
++	case KPFE_STATE_PUMP:
++		ret = kpfe_regulate(charger, &endpoint);
++		if (ret < 0)
++			kpfe_enter_error(charger, ret);
++		else if (ret > 0)
++			kpfe_end_manual_session(charger, &endpoint);
++		else
++			kpfe_schedule(charger, KPFE_POLL_MS);
++		break;
++	case KPFE_STATE_ERROR:
++		ret = kpfe_restore_normal(charger);
++		if (ret)
++			dev_err(charger->dev,
++				"rollback failed after error %d: %d\n",
++				charger->last_error, ret);
++
++		dev_err(charger->dev,
++			"latched disabled after error %d; manual re-enable required\n",
++			charger->last_error);
++
++		if (ret || charger->normal_restore_pending) {
++			kpfe_set_awake(charger, ret != 0);
++			kpfe_schedule_restore(charger, ret);
++			break;
++		}
++
++		kpfe_set_awake(charger, false);
++		break;
++	}
++
++	mutex_unlock(&charger->lock);
++}
++
++static int kpfe_psy_notifier(struct notifier_block *nb,
++			     unsigned long event, void *data)
++{
++	struct kpfe_charger *charger =
++		container_of(nb, struct kpfe_charger, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event != PSY_EVENT_PROP_CHANGED ||
++	    READ_ONCE(charger->stopping) || READ_ONCE(charger->suspended))
++		return NOTIFY_DONE;
++
++	if (psy == charger->battery || psy == charger->usb ||
++	    psy == charger->master || psy == charger->slave)
++		mod_delayed_work(system_wq, &charger->work, 0);
++
++	return NOTIFY_OK;
++}
++
++static ssize_t enabled_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(charger->enabled));
++}
++
++static ssize_t enabled_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	struct kpfe_endpoint endpoint = {
++		.reason = KPFE_END_MANUAL_DISABLE,
++	};
++	const char *profile;
++	bool enabled;
++	bool eligible;
++	bool had_session;
++	bool pumps_off;
++	int ret;
++
++	ret = kstrtobool(buf, &enabled);
++	if (ret)
++		return ret;
++
++	if (enabled) {
++		mutex_lock(&charger->lock);
++		if (charger->stopping || charger->suspended) {
++			ret = -EBUSY;
++			goto reject_enable;
++		}
++		if (charger->enabled) {
++			mutex_unlock(&charger->lock);
++			return count;
++		}
++		if (charger->handoff_active ||
++		    charger->normal_restore_pending ||
++		    charger->state != KPFE_STATE_IDLE) {
++			ret = -EBUSY;
++			goto reject_enable;
++		}
++		if (!kpfe_get_profile_limits(charger)) {
++			ret = -EINVAL;
++			goto reject_enable;
++		}
++
++		ret = kpfe_pumps_are_off(charger, &pumps_off);
++		if (ret)
++			goto reject_enable;
++		if (!pumps_off) {
++			ret = -EBUSY;
++			goto reject_enable;
++		}
++		ret = kpfe_check_pump_health(charger);
++		if (ret)
++			goto reject_enable;
++
++		ret = kpfe_is_eligible(charger, false, &eligible, &endpoint);
++		if (ret)
++			goto reject_enable;
++		if (!eligible) {
++			ret = -EAGAIN;
++			goto reject_enable;
++		}
++
++		profile = kpfe_get_profile_name(charger->profile);
++		WRITE_ONCE(charger->last_end_reason, KPFE_END_NONE);
++		charger->enabled = true;
++		charger->last_error = 0;
++		charger->state = KPFE_STATE_IDLE;
++		mutex_unlock(&charger->lock);
++		dev_info(charger->dev,
++			 "coordinator enabled for dual-pump %s charging\n",
++			 profile);
++		kpfe_schedule(charger, 0);
++	} else {
++		WRITE_ONCE(charger->enabled, false);
++		cancel_delayed_work_sync(&charger->work);
++		mutex_lock(&charger->lock);
++		had_session = charger->state != KPFE_STATE_ERROR &&
++			      (charger->profile != KPFE_PROFILE_NORMAL ||
++			      charger->handoff_active ||
++			      charger->state == KPFE_STATE_PUMP_INIT ||
++			      charger->state == KPFE_STATE_PUMP);
++		if (had_session)
++			kpfe_record_end(charger, &endpoint);
++		charger->profile = KPFE_PROFILE_NORMAL;
++		ret = kpfe_restore_normal(charger);
++		if (ret) {
++			charger->last_error = ret;
++			charger->state = KPFE_STATE_ERROR;
++			kpfe_set_awake(charger, true);
++		} else {
++			charger->last_error = 0;
++			charger->state = KPFE_STATE_IDLE;
++			kpfe_set_awake(charger, false);
++		}
++		mutex_unlock(&charger->lock);
++		dev_info(charger->dev, "coordinator disabled\n");
++		kpfe_schedule_restore(charger, ret);
++		if (ret)
++			return ret;
++	}
++
++	return count;
++
++reject_enable:
++	profile = kpfe_get_profile_name(charger->profile);
++	charger->profile = KPFE_PROFILE_NORMAL;
++	mutex_unlock(&charger->lock);
++	dev_info(charger->dev,
++		 "%s selection rejected and cleared: %d\n", profile, ret);
++	return ret;
++}
++static DEVICE_ATTR_RW(enabled);
++
++static ssize_t profile_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	const char *profile;
++
++	mutex_lock(&charger->lock);
++	profile = kpfe_get_profile_name(charger->profile);
++	mutex_unlock(&charger->lock);
++
++	return sysfs_emit(buf, "%s\n", profile);
++}
++
++static ssize_t profile_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	struct kpfe_endpoint endpoint;
++	enum kpfe_charge_profile profile;
++	bool eligible;
++	bool pumps_off;
++	int ret;
++
++	if (sysfs_streq(buf, "normal"))
++		profile = KPFE_PROFILE_NORMAL;
++	else if (sysfs_streq(buf, "slow"))
++		profile = KPFE_PROFILE_SLOW;
++	else if (sysfs_streq(buf, "fast"))
++		profile = KPFE_PROFILE_FAST;
++	else
++		return -EINVAL;
++
++	mutex_lock(&charger->lock);
++	if (charger->stopping || charger->suspended || charger->enabled ||
++	    charger->handoff_active || charger->normal_restore_pending ||
++	    charger->state != KPFE_STATE_IDLE) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++
++	ret = kpfe_pumps_are_off(charger, &pumps_off);
++	if (ret)
++		goto out_unlock;
++	if (!pumps_off) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	if (profile != KPFE_PROFILE_NORMAL) {
++		ret = kpfe_check_pump_health(charger);
++		if (ret)
++			goto out_unlock;
++		ret = kpfe_is_eligible(charger, false, &eligible, &endpoint);
++		if (ret)
++			goto out_unlock;
++		if (!eligible) {
++			ret = -EAGAIN;
++			goto out_unlock;
++		}
++	}
++
++	charger->profile = profile;
++	charger->last_error = 0;
++	mutex_unlock(&charger->lock);
++	dev_info(charger->dev, "selected %s charging profile\n",
++		 kpfe_get_profile_name(profile));
++
++	return count;
++
++out_unlock:
++	mutex_unlock(&charger->lock);
++	return ret;
++}
++static DEVICE_ATTR_RW(profile);
++
++static ssize_t state_show(struct device *dev,
++			  struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	const char *state;
++
++	mutex_lock(&charger->lock);
++	state = kpfe_state_names[charger->state];
++	mutex_unlock(&charger->lock);
++
++	return sysfs_emit(buf, "%s\n", state);
++}
++static DEVICE_ATTR_RO(state);
++
++static ssize_t last_end_reason_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	enum kpfe_end_reason reason = READ_ONCE(charger->last_end_reason);
++
++	return sysfs_emit(buf, "%s\n", kpfe_get_end_reason_name(reason));
++}
++static DEVICE_ATTR_RO(last_end_reason);
++
++static ssize_t last_error_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(charger->last_error));
++}
++static DEVICE_ATTR_RO(last_error);
++
++static ssize_t requested_voltage_uv_show(struct device *dev,
++					 struct device_attribute *attr,
++					 char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n",
++			  READ_ONCE(charger->requested_voltage_uv));
++}
++static DEVICE_ATTR_RO(requested_voltage_uv);
++
++static struct attribute *kpfe_charger_attrs[] = {
++	&dev_attr_enabled.attr,
++	&dev_attr_profile.attr,
++	&dev_attr_state.attr,
++	&dev_attr_last_end_reason.attr,
++	&dev_attr_last_error.attr,
++	&dev_attr_requested_voltage_uv.attr,
++	NULL,
++};
++
++static const struct attribute_group kpfe_charger_group = {
++	.attrs = kpfe_charger_attrs,
++};
++
++static void kpfe_power_supply_put(void *data)
++{
++	power_supply_put(data);
++}
++
++static struct power_supply *
++kpfe_get_supply_by_name(struct device *dev, const char *name)
++{
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_name(name);
++	if (!psy)
++		return ERR_PTR(-EPROBE_DEFER);
++
++	ret = devm_add_action_or_reset(dev, kpfe_power_supply_put, psy);
++	if (ret)
++		return ERR_PTR(ret);
++
++	return psy;
++}
++
++static int kpfe_charger_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct kpfe_charger *charger;
++	int ret;
++
++	charger = devm_kzalloc(dev, sizeof(*charger), GFP_KERNEL);
++	if (!charger)
++		return -ENOMEM;
++
++	charger->dev = dev;
++	charger->state = KPFE_STATE_IDLE;
++	charger->profile = KPFE_PROFILE_NORMAL;
++	mutex_init(&charger->lock);
++	INIT_DELAYED_WORK(&charger->work, kpfe_work);
++	platform_set_drvdata(pdev, charger);
++
++	charger->battery = kpfe_get_supply_by_name(dev, "battery");
++	if (IS_ERR(charger->battery))
++		return PTR_ERR(charger->battery);
++
++	charger->usb = kpfe_get_supply_by_name(dev, "qcom-battmgr-usb");
++	if (IS_ERR(charger->usb))
++		return PTR_ERR(charger->usb);
++
++	charger->master =
++		devm_power_supply_get_by_reference(dev, "master-charge-pump");
++	if (IS_ERR_OR_NULL(charger->master))
++		return charger->master ? PTR_ERR(charger->master) : -EPROBE_DEFER;
++
++	charger->slave =
++		devm_power_supply_get_by_reference(dev, "slave-charge-pump");
++	if (IS_ERR_OR_NULL(charger->slave))
++		return charger->slave ? PTR_ERR(charger->slave) : -EPROBE_DEFER;
++
++	ret = kpfe_disable_pumps(charger);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to establish pumps-off state\n");
++
++	charger->psy_nb.notifier_call = kpfe_psy_notifier;
++	ret = power_supply_reg_notifier(&charger->psy_nb);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register power-supply notifier\n");
++
++	ret = devm_device_add_group(dev, &kpfe_charger_group);
++	if (ret) {
++		power_supply_unreg_notifier(&charger->psy_nb);
++		return ret;
++	}
++
++	device_init_wakeup(dev, true);
++	dev_info(dev, "dual-HL7139 coordinator ready, disabled by default\n");
++
++	return 0;
++}
++
++static void kpfe_charger_stop(struct kpfe_charger *charger)
++{
++	struct kpfe_endpoint endpoint = {
++		.reason = KPFE_END_DRIVER_STOP,
++	};
++	bool had_session;
++
++	if (READ_ONCE(charger->stopping))
++		return;
++
++	WRITE_ONCE(charger->stopping, true);
++	WRITE_ONCE(charger->enabled, false);
++	power_supply_unreg_notifier(&charger->psy_nb);
++	cancel_delayed_work_sync(&charger->work);
++
++	mutex_lock(&charger->lock);
++	had_session = charger->state != KPFE_STATE_ERROR &&
++		      (charger->profile != KPFE_PROFILE_NORMAL ||
++		      charger->handoff_active ||
++		      charger->state == KPFE_STATE_PUMP_INIT ||
++		      charger->state == KPFE_STATE_PUMP);
++	if (had_session)
++		kpfe_record_end(charger, &endpoint);
++	charger->profile = KPFE_PROFILE_NORMAL;
++	if (kpfe_restore_normal(charger))
++		dev_err(charger->dev, "failed to restore normal charging\n");
++	kpfe_set_awake(charger, false);
++	mutex_unlock(&charger->lock);
++}
++
++static void kpfe_charger_remove(struct platform_device *pdev)
++{
++	struct kpfe_charger *charger = platform_get_drvdata(pdev);
++
++	kpfe_charger_stop(charger);
++	device_init_wakeup(&pdev->dev, false);
++}
++
++static void kpfe_charger_shutdown(struct platform_device *pdev)
++{
++	kpfe_charger_stop(platform_get_drvdata(pdev));
++}
++
++static int kpfe_charger_suspend(struct device *dev)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	struct kpfe_endpoint endpoint = {
++		.reason = KPFE_END_SUSPEND,
++	};
++	bool had_session;
++	int ret;
++
++	WRITE_ONCE(charger->suspended, true);
++	WRITE_ONCE(charger->enabled, false);
++	cancel_delayed_work_sync(&charger->work);
++
++	mutex_lock(&charger->lock);
++	had_session = charger->state != KPFE_STATE_ERROR &&
++		      (charger->profile != KPFE_PROFILE_NORMAL ||
++		       charger->handoff_active ||
++		       charger->state == KPFE_STATE_PUMP_INIT ||
++		       charger->state == KPFE_STATE_PUMP);
++	if (had_session)
++		kpfe_record_end(charger, &endpoint);
++	charger->profile = KPFE_PROFILE_NORMAL;
++	ret = kpfe_restore_normal(charger);
++	if (ret) {
++		kpfe_set_awake(charger, true);
++		WRITE_ONCE(charger->suspended, false);
++		kpfe_schedule_restore(charger, ret);
++		mutex_unlock(&charger->lock);
++		return -EIO;
++	}
++	charger->state = KPFE_STATE_IDLE;
++	kpfe_set_awake(charger, false);
++	if (had_session)
++		dev_info(charger->dev,
++			 "suspend cleared manual profile; re-selection required\n");
++	mutex_unlock(&charger->lock);
++
++	return 0;
++}
++
++static int kpfe_charger_resume(struct device *dev)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++
++	WRITE_ONCE(charger->suspended, false);
++	kpfe_schedule_restore(charger, 0);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(kpfe_charger_pm_ops, kpfe_charger_suspend,
++				kpfe_charger_resume);
++
++static const struct of_device_id kpfe_charger_of_match[] = {
++	{ .compatible = "konkr,pocket-fit-elite-charger" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, kpfe_charger_of_match);
++
++static struct platform_driver kpfe_charger_driver = {
++	.probe = kpfe_charger_probe,
++	.remove = kpfe_charger_remove,
++	.shutdown = kpfe_charger_shutdown,
++	.driver = {
++		.name = "kpfe-charger",
++		.of_match_table = kpfe_charger_of_match,
++		.pm = pm_sleep_ptr(&kpfe_charger_pm_ops),
++	},
++};
++module_platform_driver(kpfe_charger_driver);
++
++MODULE_DESCRIPTION("KONKR Pocket FIT Elite dual-HL7139 charging coordinator");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0

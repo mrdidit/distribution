@@ -1,0 +1,102 @@
+From 6d8e3afba4ab57427e0a460c0120c529ceb48108 Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Sat, 15 Aug 2026 13:30:00 +0100
+Subject: [PATCH] power: supply: qcom_battmgr: track KPFE external pumps
+
+The KPFE charge coordinator disables the normal Qualcomm input path while
+the external HL7139 pair is active. Preserve coherent battery status by
+tracking that state locally, matching the stock Android driver's private
+use of battery INPUT_POWER_LIMIT as a zero-or-one pump_online flag.
+
+This is not a firmware property or a real power limit. Restrict the
+interface to the KPFE variant and prioritize the inhibited-charge state
+over the pump flag, so switching to bypass cannot be reported as charging.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 34 +++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 27157a3..57f46ae 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -368,6 +368,7 @@ struct qcom_battmgr {
+ 	struct mutex lock;
+ 
+ 	enum power_supply_charge_behaviour kpfe_charge_behaviour;
++	bool kpfe_pumps_online;
+ 	bool kpfe_ack_tainted;
+ 	bool kpfe_usb_online;
+ 	bool kpfe_usb_online_valid;
+@@ -623,6 +624,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	enum qcom_battmgr_unit unit = battmgr->unit;
+ 	int ret;
+ 
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    psp == POWER_SUPPLY_PROP_INPUT_POWER_LIMIT) {
++		val->intval = READ_ONCE(battmgr->kpfe_pumps_online);
++		return 0;
++	}
++
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+@@ -658,11 +665,18 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		if (battmgr->variant == QCOM_BATTMGR_KPFE &&
+-		    !battmgr->info.online &&
+-		    battmgr->status.status == POWER_SUPPLY_STATUS_CHARGING)
+-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-		else
++		    !battmgr->info.online) {
++			if (battmgr->status.status == POWER_SUPPLY_STATUS_CHARGING)
++				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			else
++				val->intval = battmgr->status.status;
++		} else if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++			   READ_ONCE(battmgr->kpfe_pumps_online) &&
++			   battmgr->status.status != POWER_SUPPLY_STATUS_FULL) {
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		} else {
+ 			val->intval = battmgr->status.status;
++		}
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		val->intval = battmgr->info.charge_type;
+@@ -899,6 +913,7 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
+ 		return battmgr->variant == QCOM_BATTMGR_KPFE;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+@@ -1022,6 +1037,16 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 	bool allow_charging;
+ 	int ret;
+ 
++	if (psp == POWER_SUPPLY_PROP_INPUT_POWER_LIMIT) {
++		if (battmgr->variant != QCOM_BATTMGR_KPFE ||
++		    (pval->intval != 0 && pval->intval != 1))
++			return -EINVAL;
++
++		WRITE_ONCE(battmgr->kpfe_pumps_online, pval->intval);
++		power_supply_changed(psy);
++		return 0;
++	}
++
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+@@ -1216,6 +1241,7 @@ static const enum power_supply_property kpfe_bat_props[] = {
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_INPUT_POWER_LIMIT,
+ 	POWER_SUPPLY_PROP_CHARGE_TYPE,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+-- 
+2.53.0

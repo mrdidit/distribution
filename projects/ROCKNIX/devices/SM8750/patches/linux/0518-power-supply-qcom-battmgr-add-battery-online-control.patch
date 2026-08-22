@@ -1,0 +1,254 @@
+From 15cface77af75c939ebf8227cb96d9c05651a5ba Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Thu, 13 Aug 2026 23:34:38 +0100
+Subject: [PATCH] power: supply: qcom_battmgr: add SM8750 battery online
+ control
+
+The KONKR Pocket FIT Elite stock system controls its bypass-charging
+behavior through battery firmware property 29. A value of zero stops
+battery charging while external power remains available, and one restores
+normal charging.
+
+Add an SM8750-specific battery descriptor that exposes this firmware
+property as POWER_SUPPLY_PROP_ONLINE. Validate writes and handle the
+property-set acknowledgment. The KPFE firmware leaves the SET response's
+value and result fields undefined, so validate the payload and acknowledged
+property while retaining the request's existing timeout and transport
+errors.
+
+When bypass is active, report POWER_SUPPLY_STATUS_NOT_CHARGING and notify
+the power-supply core after a successful write so userspace does not keep
+showing a charging animation.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 117 ++++++++++++++++++++++++++++-
+ 1 file changed, 115 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 92a9729..9d343ba 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -23,6 +23,7 @@ enum qcom_battmgr_variant {
+ 	QCOM_BATTMGR_SC8280XP,
+ 	QCOM_BATTMGR_SM8350,
+ 	QCOM_BATTMGR_SM8550,
++	QCOM_BATTMGR_SM8750,
+ 	QCOM_BATTMGR_X1E80100,
+ };
+ 
+@@ -73,6 +74,7 @@ enum qcom_battmgr_variant {
+ #define BATT_CHG_CTRL_EN		24
+ #define BATT_CHG_CTRL_START_THR		25
+ #define BATT_CHG_CTRL_END_THR		26
++#define BATT_ONLINE			29
+ 
+ #define BATTMGR_USB_PROPERTY_GET	0x32
+ #define BATTMGR_USB_PROPERTY_SET	0x33
+@@ -248,6 +250,7 @@ struct qcom_battmgr_info {
+ 	bool valid;
+ 
+ 	bool present;
++	bool online;
+ 	unsigned int charge_type;
+ 	unsigned int design_capacity;
+ 	unsigned int last_full_capacity;
+@@ -430,6 +433,7 @@ static const u8 sm8350_bat_prop_map[] = {
+ 	[POWER_SUPPLY_PROP_HEALTH] = BATT_HEALTH,
+ 	[POWER_SUPPLY_PROP_PRESENT] = BATT_PRESENT,
+ 	[POWER_SUPPLY_PROP_CHARGE_TYPE] = BATT_CHG_TYPE,
++	[POWER_SUPPLY_PROP_ONLINE] = BATT_ONLINE,
+ 	[POWER_SUPPLY_PROP_CAPACITY] = BATT_CAPACITY,
+ 	[POWER_SUPPLY_PROP_VOLTAGE_OCV] = BATT_VOLT_OCV,
+ 	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = BATT_VOLT_NOW,
+@@ -519,6 +523,10 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
++	if (psp == POWER_SUPPLY_PROP_ONLINE &&
++	    battmgr->variant != QCOM_BATTMGR_SM8750)
++		return -EINVAL;
++
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+ 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
+ 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+@@ -527,9 +535,21 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (psp == POWER_SUPPLY_PROP_STATUS &&
++	    battmgr->variant == QCOM_BATTMGR_SM8750) {
++		ret = qcom_battmgr_bat_sm8350_update(battmgr,
++						     POWER_SUPPLY_PROP_ONLINE);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		val->intval = battmgr->status.status;
++		if (battmgr->variant == QCOM_BATTMGR_SM8750 &&
++		    !battmgr->info.online)
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		else
++			val->intval = battmgr->status.status;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		val->intval = battmgr->info.charge_type;
+@@ -540,6 +560,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = battmgr->info.present;
+ 		break;
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = battmgr->info.online;
++		break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = battmgr->info.technology;
+ 		break;
+@@ -759,7 +782,11 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
+ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 					 enum power_supply_property psp)
+ {
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
+ 	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		return battmgr->variant == QCOM_BATTMGR_SM8750;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return 1;
+@@ -775,11 +802,30 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 					 const union power_supply_propval *pval)
+ {
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	int ret;
+ 
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+ 	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		if (battmgr->variant != QCOM_BATTMGR_SM8750)
++			return -EINVAL;
++
++		if (pval->intval != 0 && pval->intval != 1)
++			return -EINVAL;
++
++		mutex_lock(&battmgr->lock);
++		ret = qcom_battmgr_request_property(battmgr,
++						    BATTMGR_BAT_PROPERTY_SET,
++						    BATT_ONLINE, pval->intval);
++		if (!ret)
++			battmgr->info.online = pval->intval;
++		mutex_unlock(&battmgr->lock);
++		if (!ret)
++			power_supply_changed(psy);
++
++		return ret;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+@@ -930,6 +976,43 @@ static const struct power_supply_desc sm8550_bat_psy_desc = {
+ 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
+ };
+ 
++static const enum power_supply_property sm8750_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
++	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
++	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
++	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_desc sm8750_bat_psy_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = sm8750_bat_props,
++	.num_properties = ARRAY_SIZE(sm8750_bat_props),
++	.get_property = qcom_battmgr_bat_get_property,
++	.set_property = qcom_battmgr_bat_set_property,
++	.property_is_writeable = qcom_battmgr_bat_is_writeable,
++};
++
+ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
+ 					enum power_supply_property psp,
+ 					union power_supply_propval *val)
+@@ -1379,6 +1462,30 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 	}
+ 
+ 	switch (opcode) {
++	case BATTMGR_BAT_PROPERTY_SET:
++		if (payload_len != sizeof(resp->intval)) {
++			dev_warn(battmgr->dev,
++				 "invalid payload length for battery property set: %zd\n",
++				 payload_len);
++			battmgr->error = -ENODATA;
++			break;
++		}
++
++		property = le32_to_cpu(resp->intval.property);
++		if (property != BATT_ONLINE) {
++			dev_warn(battmgr->dev,
++				 "unexpected battery property set response: %#x\n",
++				 property);
++			battmgr->error = -ENODATA;
++			break;
++		}
++
++		/*
++		 * KPFE firmware leaves value and result undefined in the SET
++		 * acknowledgment. A matching property is the acknowledgment.
++		 */
++		battmgr->error = 0;
++		break;
+ 	case BATTMGR_BAT_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
+ 		if (property == BATT_MODEL_NAME) {
+@@ -1413,6 +1520,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case BATT_PRESENT:
+ 			battmgr->info.present = le32_to_cpu(resp->intval.value);
+ 			break;
++		case BATT_ONLINE:
++			battmgr->info.online = le32_to_cpu(resp->intval.value);
++			break;
+ 		case BATT_CHG_TYPE:
+ 			battmgr->info.charge_type = le32_to_cpu(resp->intval.value);
+ 			break;
+@@ -1616,6 +1726,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
++	{ .compatible = "qcom,sm8750-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8750 },
+ 	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
+ 	{}
+@@ -1690,7 +1801,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
+-		if (battmgr->variant == QCOM_BATTMGR_SM8550)
++		if (battmgr->variant == QCOM_BATTMGR_SM8750)
++			psy_desc = &sm8750_bat_psy_desc;
++		else if (battmgr->variant == QCOM_BATTMGR_SM8550)
+ 			psy_desc = &sm8550_bat_psy_desc;
+ 		else
+ 			psy_desc = &sm8350_bat_psy_desc;
