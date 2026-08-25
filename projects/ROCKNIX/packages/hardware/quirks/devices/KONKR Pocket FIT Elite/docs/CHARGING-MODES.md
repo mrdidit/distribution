@@ -127,6 +127,35 @@ safety endpoint, not a fixed SOC cutoff, thermal stop, or implementation
 failure. Private evidence:
 `thermal-comparison/20260821-fast36-pump-vbat-endpoint-50-to62/FAST36-PUMP-VBAT-ENDPOINT-RESULT.md`.
 
+## Input-power status
+
+`kpfe_fast_charge status` appends a read-only, machine-parseable input-power
+group:
+
+```text
+input_power_path=offline|qcom|dual-pump|transition|unavailable
+input_power_valid=0|1
+input_power_uw=<nonnegative integer>
+```
+
+`qcom` measures the Qualcomm-path USB input from USB voltage and current.
+`dual-pump` measures each HL7139 input separately and reports their combined
+power. Both calculations convert microvolts multiplied by microamps into
+microwatts. The helper uses checked signed-64-bit arithmetic and publishes a
+number only when coordinator, policy, source, and pump routing remain coherent
+across the electrical sample.
+
+Offline, transitional, failed, erroneous, or incoherent captures report an
+invalid zero sentinel rather than retaining an earlier number. A changed route
+during collection reports `transition`; missing or invalid data reports
+`unavailable`. Normal requested-voltage regulation does not itself invalidate
+an otherwise stable active pump route.
+
+USB input power and battery charge power are different measurements. The QCOM
+path can consume input power while Bypass or an inhibited Limit policy prevents
+battery charging. Battery voltage/current and charge-counter movement remain
+the evidence for battery-side flow.
+
 ## Bypass and charge limits
 
 The KPFE kernel exposes bypass through the standard battery

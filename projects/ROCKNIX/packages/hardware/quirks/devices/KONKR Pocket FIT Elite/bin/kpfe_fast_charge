@@ -34,20 +34,286 @@ read_value() {
   cat "${1}" 2>/dev/null
 }
 
+read_optional() {
+  read_value "${1}" || :
+}
+
+capture_status() {
+  snapshot_enabled=$(read_optional "${COORDINATOR}/enabled")
+  snapshot_profile=$(read_optional "${COORDINATOR}/profile")
+  snapshot_state=$(read_optional "${COORDINATOR}/state")
+  snapshot_last_error=$(read_optional "${COORDINATOR}/last_error")
+  snapshot_last_end_reason=$(read_optional "${COORDINATOR}/last_end_reason")
+  snapshot_requested_voltage_uv=$(
+    read_optional "${COORDINATOR}/requested_voltage_uv"
+  )
+  snapshot_usb_online=$(read_optional "${USB}/online")
+  snapshot_usb_type=$(read_optional "${USB}/usb_type")
+  snapshot_charge_behaviour=$(read_optional "${BATTERY}/charge_behaviour")
+  snapshot_master_online=$(read_optional "${MASTER}/online")
+  snapshot_master_health=$(read_optional "${MASTER}/health")
+  snapshot_slave_online=$(read_optional "${SLAVE}/online")
+  snapshot_slave_health=$(read_optional "${SLAVE}/health")
+}
+
+is_unsigned_decimal() {
+  case ${1} in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+normalise_signed_64_uint() {
+  normalise_value=${1}
+
+  is_unsigned_decimal "${normalise_value}" || return 1
+  while [ "${normalise_value#0}" != "${normalise_value}" ]; do
+    normalise_value=${normalise_value#0}
+  done
+  [ -n "${normalise_value}" ] || normalise_value=0
+
+  normalise_length=${#normalise_value}
+  [ "${normalise_length}" -lt 19 ] || {
+    [ "${normalise_length}" -eq 19 ] &&
+      [ "${normalise_value}" -le 9223372036854775807 ] 2>/dev/null
+  } || return 1
+
+  printf '%s\n' "${normalise_value}"
+}
+
+power_product_uw() {
+  power_voltage=$(normalise_signed_64_uint "${1}") || return 1
+  power_current=$(normalise_signed_64_uint "${2}") || return 1
+
+  if [ "${power_current}" -eq 0 ]; then
+    printf '0\n'
+    return 0
+  fi
+
+  power_voltage_max=$((9223372036854775807 / power_current))
+  [ "${power_voltage}" -le "${power_voltage_max}" ] || return 1
+  printf '%s\n' "$((power_voltage * power_current / 1000000))"
+}
+
+classify_power_snapshot() {
+  classify_enabled=${1}
+  classify_profile=${2}
+  classify_state=${3}
+  classify_error=${4}
+  classify_reason=${5}
+  classify_requested=${6}
+  classify_usb_online=${7}
+  classify_usb_type=${8}
+  classify_charge_behaviour=${9}
+  shift 9
+  classify_master_online=${1}
+  classify_master_health=${2}
+  classify_slave_online=${3}
+  classify_slave_health=${4}
+
+  case ${classify_enabled} in 0|1) ;; *) echo unavailable; return ;; esac
+  case ${classify_profile} in normal|slow|fast) ;; *) echo unavailable; return ;; esac
+  case ${classify_state} in
+    idle|pump-init|pump|error) ;;
+    *) echo unavailable; return ;;
+  esac
+  [ "${classify_error}" = 0 ] || {
+    echo unavailable
+    return
+  }
+  [ -n "${classify_reason}" ] || {
+    echo unavailable
+    return
+  }
+  classify_requested_normalised=$(
+    normalise_signed_64_uint "${classify_requested}"
+  ) || {
+    echo unavailable
+    return
+  }
+  case ${classify_usb_online} in 0|1) ;; *) echo unavailable; return ;; esac
+  case ${classify_master_online} in 0|1) ;; *) echo unavailable; return ;; esac
+  case ${classify_slave_online} in 0|1) ;; *) echo unavailable; return ;; esac
+  [ -n "${classify_usb_type}" ] &&
+    [ -n "${classify_charge_behaviour}" ] &&
+    [ -n "${classify_master_health}" ] &&
+    [ -n "${classify_slave_health}" ] || {
+    echo unavailable
+    return
+  }
+
+  if [ "${classify_state}" = error ]; then
+    echo unavailable
+  elif [ "${classify_enabled}" = 0 ]; then
+    if [ "${classify_profile}" = normal ] &&
+       [ "${classify_state}" = idle ]; then
+      if [ "${classify_requested_normalised}" -ne 0 ] ||
+         [ "${classify_master_online}" -ne 0 ] ||
+         [ "${classify_slave_online}" -ne 0 ]; then
+        echo unavailable
+      elif [ "${classify_usb_online}" = 0 ]; then
+        echo offline
+      else
+        echo qcom
+      fi
+    else
+      echo transition
+    fi
+  elif { [ "${classify_profile}" = slow ] ||
+         [ "${classify_profile}" = fast ]; }; then
+    case ${classify_state} in
+      idle|pump-init)
+        echo transition
+        ;;
+      pump)
+        if [ "${classify_requested_normalised}" -gt 0 ] &&
+           [ "${classify_usb_online}" = 1 ] &&
+           case ${classify_usb_type} in *'[PD_PPS]'*) true ;; *) false ;; esac &&
+           case ${classify_charge_behaviour} in *'[auto]'*) true ;; *) false ;; esac &&
+           [ "${classify_master_online}" = 1 ] &&
+           [ "${classify_master_health}" = Good ] &&
+           [ "${classify_slave_online}" = 1 ] &&
+           [ "${classify_slave_health}" = Good ]; then
+          echo dual-pump
+        else
+          echo unavailable
+        fi
+        ;;
+    esac
+  else
+    echo unavailable
+  fi
+}
+
+same_power_snapshot() {
+  [ "${before_enabled}" = "${snapshot_enabled}" ] &&
+    [ "${before_profile}" = "${snapshot_profile}" ] &&
+    [ "${before_state}" = "${snapshot_state}" ] &&
+    [ "${before_last_error}" = "${snapshot_last_error}" ] &&
+    [ "${before_usb_online}" = "${snapshot_usb_online}" ] &&
+    [ "${before_usb_type}" = "${snapshot_usb_type}" ] &&
+    [ "${before_charge_behaviour}" = "${snapshot_charge_behaviour}" ] &&
+    [ "${before_master_online}" = "${snapshot_master_online}" ] &&
+    [ "${before_master_health}" = "${snapshot_master_health}" ] &&
+    [ "${before_slave_online}" = "${snapshot_slave_online}" ] &&
+    [ "${before_slave_health}" = "${snapshot_slave_health}" ]
+}
+
+derive_input_power() {
+  input_power_path=unavailable
+  input_power_valid=0
+  input_power_uw=0
+
+  capture_status
+  before_enabled=${snapshot_enabled}
+  before_profile=${snapshot_profile}
+  before_state=${snapshot_state}
+  before_last_error=${snapshot_last_error}
+  before_last_end_reason=${snapshot_last_end_reason}
+  before_requested_voltage_uv=${snapshot_requested_voltage_uv}
+  before_usb_online=${snapshot_usb_online}
+  before_usb_type=${snapshot_usb_type}
+  before_charge_behaviour=${snapshot_charge_behaviour}
+  before_master_online=${snapshot_master_online}
+  before_master_health=${snapshot_master_health}
+  before_slave_online=${snapshot_slave_online}
+  before_slave_health=${snapshot_slave_health}
+  before_power_path=$(classify_power_snapshot \
+    "${before_enabled}" "${before_profile}" "${before_state}" \
+    "${before_last_error}" "${before_last_end_reason}" \
+    "${before_requested_voltage_uv}" "${before_usb_online}" \
+    "${before_usb_type}" "${before_charge_behaviour}" \
+    "${before_master_online}" "${before_master_health}" "${before_slave_online}" \
+    "${before_slave_health}")
+
+  power_electrical_valid=1
+  case ${before_power_path} in
+    offline|transition)
+      input_power_path=${before_power_path}
+      return
+      ;;
+    unavailable)
+      return
+      ;;
+    qcom)
+      qcom_voltage=$(read_optional "${USB}/voltage_now")
+      qcom_current=$(read_optional "${USB}/current_now")
+      qcom_power_uw=$(power_product_uw \
+        "${qcom_voltage}" "${qcom_current}") || power_electrical_valid=0
+      ;;
+    dual-pump)
+      master_voltage=$(read_optional "${MASTER}/voltage_now")
+      master_current=$(read_optional "${MASTER}/current_now")
+      slave_voltage=$(read_optional "${SLAVE}/voltage_now")
+      slave_current=$(read_optional "${SLAVE}/current_now")
+      master_power_uw=$(power_product_uw \
+        "${master_voltage}" "${master_current}") || power_electrical_valid=0
+      slave_power_uw=$(power_product_uw \
+        "${slave_voltage}" "${slave_current}") || power_electrical_valid=0
+      if [ "${power_electrical_valid}" = 1 ]; then
+        [ "${master_power_uw}" -le \
+          "$((9223372036854775807 - slave_power_uw))" ] ||
+          power_electrical_valid=0
+      fi
+      ;;
+  esac
+
+  # Capture the public base status again after the electrical reads. The final
+  # snapshot is the one printed below; a changed routing tuple invalidates the
+  # intervening wattage sample.
+  capture_status
+  after_power_path=$(classify_power_snapshot \
+    "${snapshot_enabled}" "${snapshot_profile}" "${snapshot_state}" \
+    "${snapshot_last_error}" "${snapshot_last_end_reason}" \
+    "${snapshot_requested_voltage_uv}" "${snapshot_usb_online}" \
+    "${snapshot_usb_type}" "${snapshot_charge_behaviour}" \
+    "${snapshot_master_online}" "${snapshot_master_health}" \
+    "${snapshot_slave_online}" "${snapshot_slave_health}")
+
+  if [ "${before_power_path}" = unavailable ] ||
+     [ "${after_power_path}" = unavailable ] ||
+     [ "${power_electrical_valid}" = 0 ]; then
+    return
+  fi
+  if ! same_power_snapshot ||
+     [ "${before_power_path}" != "${after_power_path}" ]; then
+    input_power_path=transition
+    return
+  fi
+
+  case ${after_power_path} in
+    qcom)
+      input_power_path=qcom
+      input_power_valid=1
+      input_power_uw=${qcom_power_uw}
+      ;;
+    dual-pump)
+      input_power_path=dual-pump
+      input_power_valid=1
+      input_power_uw=$((master_power_uw + slave_power_uw))
+      ;;
+  esac
+}
+
 show_status() {
-  echo "enabled=$(read_value "${COORDINATOR}/enabled")"
-  echo "profile=$(read_value "${COORDINATOR}/profile")"
-  echo "state=$(read_value "${COORDINATOR}/state")"
-  echo "last_error=$(read_value "${COORDINATOR}/last_error")"
-  echo "last_end_reason=$(read_value "${COORDINATOR}/last_end_reason")"
-  echo "requested_voltage_uv=$(read_value "${COORDINATOR}/requested_voltage_uv")"
-  echo "usb_online=$(read_value "${USB}/online")"
-  echo "usb_type=$(read_value "${USB}/usb_type")"
-  echo "charge_behaviour=$(read_value "${BATTERY}/charge_behaviour")"
-  echo "master_online=$(read_value "${MASTER}/online")"
-  echo "master_health=$(read_value "${MASTER}/health")"
-  echo "slave_online=$(read_value "${SLAVE}/online")"
-  echo "slave_health=$(read_value "${SLAVE}/health")"
+  derive_input_power
+
+  echo "enabled=${snapshot_enabled}"
+  echo "profile=${snapshot_profile}"
+  echo "state=${snapshot_state}"
+  echo "last_error=${snapshot_last_error}"
+  echo "last_end_reason=${snapshot_last_end_reason}"
+  echo "requested_voltage_uv=${snapshot_requested_voltage_uv}"
+  echo "usb_online=${snapshot_usb_online}"
+  echo "usb_type=${snapshot_usb_type}"
+  echo "charge_behaviour=${snapshot_charge_behaviour}"
+  echo "master_online=${snapshot_master_online}"
+  echo "master_health=${snapshot_master_health}"
+  echo "slave_online=${snapshot_slave_online}"
+  echo "slave_health=${snapshot_slave_health}"
+  echo "input_power_path=${input_power_path}"
+  echo "input_power_valid=${input_power_valid}"
+  echo "input_power_uw=${input_power_uw}"
 }
 
 if [ -z "${COORDINATOR}" ]; then
