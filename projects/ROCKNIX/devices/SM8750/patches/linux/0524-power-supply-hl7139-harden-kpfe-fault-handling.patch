@@ -1,0 +1,178 @@
+From 986d9d85b9358ee2a7767383470686515c175edb Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Sat, 15 Aug 2026 13:35:00 +0100
+Subject: [PATCH] power: supply: hl7139: harden KPFE fault handling
+
+The upcoming KPFE coordinator requires both charge pumps to fail closed.
+Publish retained hardware health, refuse to enable a pump while a known
+severe condition is present, and immediately clear its enable bit when an
+IRQ reports thermal, over-voltage, over-current, or flying-capacitor
+faults.
+
+This driver's initialization table is recovered specifically from KPFE.
+Require the KPFE board compatible before binding.  Remove the unrestricted
+I2C ID match so another HL7139 design cannot accidentally receive KPFE's
+board-specific register programming.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ .../bindings/power/supply/halomicro,hl7139.yaml |  7 +++-
+ drivers/power/supply/hl7139_charger.c            | 48 ++++++++++++++++++----
+ 2 files changed, 45 insertions(+), 10 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml b/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
+index d85a0cf..5716fd2 100644
+--- a/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
++++ b/Documentation/devicetree/bindings/power/supply/halomicro,hl7139.yaml
+@@ -20,7 +20,9 @@ allOf:
+ 
+ properties:
+   compatible:
+-    const: halomicro,hl7139
++    items:
++      - const: konkr,pocket-fit-elite-hl7139
++      - const: halomicro,hl7139
+ 
+   reg:
+     maxItems: 1
+@@ -55,7 +57,8 @@ examples:
+         #size-cells = <0>;
+ 
+         charge-pump@5f {
+-            compatible = "halomicro,hl7139";
++            compatible = "konkr,pocket-fit-elite-hl7139",
++                         "halomicro,hl7139";
+             reg = <0x5f>;
+             interrupt-parent = <&tlmm>;
+             interrupts = <68 IRQ_TYPE_EDGE_FALLING>;
+diff --git a/drivers/power/supply/hl7139_charger.c b/drivers/power/supply/hl7139_charger.c
+index d59734c..4be8947 100644
+--- a/drivers/power/supply/hl7139_charger.c
++++ b/drivers/power/supply/hl7139_charger.c
+@@ -62,6 +62,7 @@ struct hl7139 {
+ 	struct power_supply *psy;
+ 	struct power_supply_desc psy_desc;
+ 	enum hl7139_role role;
++	int health;
+ };
+ 
+ static const struct reg_sequence hl7139_kpfe_init_regs[] = {
+@@ -119,9 +120,26 @@ static int hl7139_read_irq_regs(struct hl7139 *chip, u8 *values)
+ 	return 0;
+ }
+ 
++static int hl7139_get_health(const u8 *values)
++{
++	if (values[4] & HL7139_STATUS_B_THERMAL)
++		return POWER_SUPPLY_HEALTH_OVERHEAT;
++	if (values[3] & (HL7139_STATUS_A_VIN_OVP |
++			 HL7139_STATUS_A_VBAT_OVP))
++		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	if (values[4] & (HL7139_STATUS_B_IIN_OCP |
++			 HL7139_STATUS_B_IBAT_OCP))
++		return POWER_SUPPLY_HEALTH_OVERCURRENT;
++	if (values[4] & HL7139_STATUS_B_CFLY_SHORT)
++		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++
++	return POWER_SUPPLY_HEALTH_GOOD;
++}
++
+ static int hl7139_set_online(struct hl7139 *chip, bool online)
+ {
+ 	u8 irq_values[ARRAY_SIZE(hl7139_irq_regs)];
++	int health;
+ 	int ret;
+ 
+ 	if (online) {
+@@ -129,6 +147,11 @@ static int hl7139_set_online(struct hl7139 *chip, bool online)
+ 		ret = hl7139_read_irq_regs(chip, irq_values);
+ 		if (ret)
+ 			return ret;
++
++		health = hl7139_get_health(irq_values);
++		WRITE_ONCE(chip->health, health);
++		if (health != POWER_SUPPLY_HEALTH_GOOD)
++			return -EIO;
+ 	}
+ 
+ 	return regmap_update_bits(chip->regmap, HL7139_REG_CTRL0,
+@@ -150,6 +173,7 @@ static enum power_supply_property hl7139_properties[] = {
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+@@ -168,6 +192,9 @@ static int hl7139_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = 1;
+ 		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = READ_ONCE(chip->health);
++		return 0;
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		ret = regmap_read(chip->regmap, HL7139_REG_CTRL0, &reg);
+@@ -234,6 +261,7 @@ static int hl7139_property_is_writeable(struct power_supply *psy,
+ static irqreturn_t hl7139_irq_thread(int irq, void *data)
+ {
+ 	struct hl7139 *chip = data;
++	int health;
+ 	u8 values[ARRAY_SIZE(hl7139_irq_regs)];
+ 	int ret;
+ 
+@@ -261,6 +289,16 @@ static irqreturn_t hl7139_irq_thread(int irq, void *data)
+ 	if (values[4] & HL7139_STATUS_B_THERMAL)
+ 		dev_err_ratelimited(chip->dev, "thermal shutdown\n");
+ 
++	health = hl7139_get_health(values);
++	if (health != POWER_SUPPLY_HEALTH_GOOD) {
++		WRITE_ONCE(chip->health, health);
++		ret = hl7139_set_online(chip, false);
++		if (ret)
++			dev_err_ratelimited(chip->dev,
++					    "failed to disable after fault: %d\n",
++					    ret);
++	}
++
+ 	power_supply_changed(chip->psy);
+ 	return IRQ_HANDLED;
+ }
+@@ -311,6 +349,7 @@ static int hl7139_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	chip->dev = dev;
++	chip->health = POWER_SUPPLY_HEALTH_GOOD;
+ 	chip->regmap = devm_regmap_init_i2c(client, &hl7139_regmap_config);
+ 	if (IS_ERR(chip->regmap))
+ 		return dev_err_probe(dev, PTR_ERR(chip->regmap),
+@@ -387,17 +426,11 @@ static void hl7139_shutdown(struct i2c_client *client)
+ }
+ 
+ static const struct of_device_id hl7139_of_match[] = {
+-	{ .compatible = "halomicro,hl7139" },
++	{ .compatible = "konkr,pocket-fit-elite-hl7139" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, hl7139_of_match);
+ 
+-static const struct i2c_device_id hl7139_i2c_ids[] = {
+-	{ "hl7139" },
+-	{ }
+-};
+-MODULE_DEVICE_TABLE(i2c, hl7139_i2c_ids);
+-
+ static struct i2c_driver hl7139_driver = {
+ 	.driver = {
+ 		.name = "hl7139-charger",
+@@ -405,7 +438,6 @@ static struct i2c_driver hl7139_driver = {
+ 	},
+ 	.probe = hl7139_probe,
+ 	.shutdown = hl7139_shutdown,
+-	.id_table = hl7139_i2c_ids,
+ };
+ module_i2c_driver(hl7139_driver);
+ 
+-- 
+2.51.0

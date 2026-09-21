@@ -1,0 +1,163 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ROCKNIX (https://github.com/ROCKNIX)
+
+# Charging policy for the KONKR Pocket FIT Elite. The kernel maps the standard
+# charge_behaviour values to the KPFE firmware bypass control.
+
+FUNCTIONS_FILE="${ROCKNIX_FUNCTIONS:-/etc/profile.d/001-functions}"
+. "${FUNCTIONS_FILE}"
+
+BATTERY="${BATTERY:-/sys/class/power_supply/battery}"
+MODE_KEY="battery.charging.mode"
+LIMIT_KEY="battery.charging.limit"
+HYSTERESIS=5
+
+usage() {
+  echo "Usage: $0 normal|bypass|limit <50|60|70|80|90|100>|status|list|monitor"
+}
+
+valid_limit() {
+  case ${1} in
+    50|60|70|80|90|100) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+write_behaviour() {
+  [ -w "${BATTERY}/charge_behaviour" ] || {
+    echo "${BATTERY}/charge_behaviour is not writable" >&2
+    return 1
+  }
+
+  current=$(cat "${BATTERY}/charge_behaviour" 2>/dev/null) || return 1
+  case ${current} in
+    *"[${1}]"*) return 0 ;;
+    *) echo "${1}" >"${BATTERY}/charge_behaviour" || return 1 ;;
+  esac
+
+  current=$(cat "${BATTERY}/charge_behaviour" 2>/dev/null) || return 1
+  case ${current} in
+    *"[${1}]"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+write_thresholds() {
+  end=${1}
+  start=$((end - HYSTERESIS))
+
+  # The firmware-backed Linux interface has a 55% minimum end threshold.
+  # The 50% policy is still enforced exactly by charge_behaviour below.
+  [ "${end}" -lt 55 ] && end=55
+  [ "${start}" -lt 50 ] && start=50
+
+  [ -w "${BATTERY}/charge_control_end_threshold" ] || return 1
+  [ -w "${BATTERY}/charge_control_start_threshold" ] || return 1
+
+  current=$(cat "${BATTERY}/charge_control_end_threshold" 2>/dev/null) || return 1
+  [ "${current}" = "${end}" ] ||
+    echo "${end}" >"${BATTERY}/charge_control_end_threshold"
+
+  current=$(cat "${BATTERY}/charge_control_start_threshold" 2>/dev/null) || return 1
+  [ "${current}" = "${start}" ] ||
+    echo "${start}" >"${BATTERY}/charge_control_start_threshold"
+
+  [ "$(cat "${BATTERY}/charge_control_end_threshold" 2>/dev/null)" = "${end}" ] &&
+    [ "$(cat "${BATTERY}/charge_control_start_threshold" 2>/dev/null)" = "${start}" ]
+}
+
+apply_policy() {
+  mode=$(get_setting "${MODE_KEY}")
+
+  case ${mode} in
+    bypass)
+      write_behaviour inhibit-charge
+    ;;
+    limit)
+      limit=$(get_setting "${LIMIT_KEY}")
+      valid_limit "${limit}" || return 1
+      write_thresholds "${limit}" || return 1
+      capacity=$(cat "${BATTERY}/capacity" 2>/dev/null) || return 1
+
+      case ${capacity} in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+
+      if [ "${capacity}" -ge "${limit}" ]; then
+        write_behaviour inhibit-charge
+      elif [ "${capacity}" -le "$((limit - HYSTERESIS))" ]; then
+        write_behaviour auto
+      elif [ "${1}" = initialize ]; then
+        write_behaviour auto
+      fi
+    ;;
+    normal|'')
+      write_thresholds 100 || return 1
+      write_behaviour auto
+    ;;
+    *)
+      echo "Unknown charging mode: ${mode}" >&2
+      return 1
+    ;;
+  esac
+}
+
+case ${1} in
+  normal|bypass)
+    set_setting "${MODE_KEY}" "${1}"
+    apply_policy
+  ;;
+  limit)
+    valid_limit "${2}" || {
+      usage >&2
+      exit 2
+    }
+    set_setting "${LIMIT_KEY}" "${2}"
+    set_setting "${MODE_KEY}" limit
+    apply_policy initialize
+  ;;
+  status)
+    mode=$(get_setting "${MODE_KEY}")
+    [ -n "${mode}" ] || mode=normal
+    echo "mode=${mode}"
+    [ "${mode}" = limit ] && echo "limit=$(get_setting "${LIMIT_KEY}")"
+    echo "capacity=$(cat "${BATTERY}/capacity" 2>/dev/null)"
+    echo "charge_behaviour=$(cat "${BATTERY}/charge_behaviour" 2>/dev/null)"
+    echo "start_threshold=$(cat "${BATTERY}/charge_control_start_threshold" 2>/dev/null)"
+    echo "end_threshold=$(cat "${BATTERY}/charge_control_end_threshold" 2>/dev/null)"
+    echo "status=$(cat "${BATTERY}/status" 2>/dev/null)"
+  ;;
+  list)
+    cat <<EOF
+normal
+bypass
+limit 50
+limit 60
+limit 70
+limit 80
+limit 90
+limit 100
+EOF
+  ;;
+  monitor)
+    LOCK_DIR="/run/charging-mode-monitor.lock"
+    mkdir "${LOCK_DIR}" 2>/dev/null || exit 0
+    trap 'rmdir "${LOCK_DIR}"' EXIT INT TERM
+
+    while [ ! -w "${BATTERY}/charge_behaviour" ] ||
+          [ ! -r "${BATTERY}/capacity" ]; do
+      sleep 1
+    done
+
+    while true; do
+      apply_policy
+      sleep 10
+    done
+  ;;
+  *)
+    usage >&2
+    exit 2
+  ;;
+esac

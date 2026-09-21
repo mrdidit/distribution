@@ -1,0 +1,142 @@
+From 8a1fe4d319ad19f1d8ec4df5cd79de03d26f4734 Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Sat, 15 Aug 2026 12:00:00 +0100
+Subject: [PATCH] power: supply: qcom_battmgr: add KPFE input current control
+
+Expose the KPFE USB input-current-limit property as writable and map it
+to firmware property 5. Require an online input, bound requests to the
+observed 13 mA disable value through the 5 A platform maximum, and validate
+that each property-set acknowledgment names the exact outstanding property.
+
+This provides the normal-charger hand-off primitive needed by the later
+dual-HL7139 coordinator without enabling either charge pump.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 64 +++++++++++++++++++++++++------------
+ 1 file changed, 44 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 8e087b6..7c19f4f 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -93,6 +93,8 @@ enum qcom_battmgr_variant {
+ #define KPFE_PPS_VOLTAGE_MIN_UV		5000000
+ #define KPFE_PPS_VOLTAGE_MAX_UV		11000000
+ #define KPFE_PPS_VOLTAGE_STEP_UV	20000
++#define KPFE_INPUT_CURRENT_MIN_UA	13000
++#define KPFE_INPUT_CURRENT_MAX_UA	5000000
+ 
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
+@@ -338,6 +340,7 @@ struct qcom_battmgr {
+ 	struct qcom_battmgr_ac ac;
+ 	struct qcom_battmgr_usb usb;
+ 	struct qcom_battmgr_wireless wireless;
++	unsigned int expected_usb_set_property;
+ 
+ 	struct work_struct enable_work;
+ 
+@@ -1138,21 +1141,34 @@ static int qcom_battmgr_usb_set_property(struct power_supply *psy,
+ 					 const union power_supply_propval *pval)
+ {
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+-	u32 voltage;
++	u32 property;
++	u32 value;
+ 	int ret;
+ 
+ 	if (!battmgr->service_up)
+ 		return -EAGAIN;
+ 
+-	if (battmgr->variant != QCOM_BATTMGR_KPFE ||
+-	    psp != POWER_SUPPLY_PROP_VOLTAGE_NOW)
++	if (battmgr->variant != QCOM_BATTMGR_KPFE)
+ 		return -EINVAL;
+ 
+-	voltage = pval->intval;
+-	if (voltage < KPFE_PPS_VOLTAGE_MIN_UV ||
+-	    voltage > KPFE_PPS_VOLTAGE_MAX_UV ||
+-	    voltage % KPFE_PPS_VOLTAGE_STEP_UV)
++	value = pval->intval;
++	switch (psp) {
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		property = USB_VOLT_NOW;
++		if (value < KPFE_PPS_VOLTAGE_MIN_UV ||
++		    value > KPFE_PPS_VOLTAGE_MAX_UV ||
++		    value % KPFE_PPS_VOLTAGE_STEP_UV)
++			return -EINVAL;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		property = USB_INPUT_CURR_LIMIT;
++		if (value < KPFE_INPUT_CURRENT_MIN_UA ||
++		    value > KPFE_INPUT_CURRENT_MAX_UA)
++			return -EINVAL;
++		break;
++	default:
+ 		return -EINVAL;
++	}
+ 
+ 	mutex_lock(&battmgr->lock);
+ 
+@@ -1166,21 +1182,28 @@ static int qcom_battmgr_usb_set_property(struct power_supply *psy,
+ 		goto out_unlock;
+ 	}
+ 
+-	ret = qcom_battmgr_request_property(battmgr,
+-					    BATTMGR_USB_PROPERTY_GET,
+-					    USB_ADAP_TYPE, 0);
+-	if (ret)
+-		goto out_unlock;
+-	if (battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS) {
+-		ret = -EOPNOTSUPP;
+-		goto out_unlock;
++	if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW) {
++		ret = qcom_battmgr_request_property(battmgr,
++						    BATTMGR_USB_PROPERTY_GET,
++						    USB_ADAP_TYPE, 0);
++		if (ret)
++			goto out_unlock;
++		if (battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS) {
++			ret = -EOPNOTSUPP;
++			goto out_unlock;
++		}
+ 	}
+ 
++	battmgr->expected_usb_set_property = property;
+ 	ret = qcom_battmgr_request_property(battmgr,
+ 					    BATTMGR_USB_PROPERTY_SET,
+-					    USB_VOLT_NOW, voltage);
+-	if (!ret)
+-		battmgr->usb.voltage_now = voltage;
++					    property, value);
++	if (!ret) {
++		if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW)
++			battmgr->usb.voltage_now = value;
++		else
++			battmgr->usb.current_limit = value;
++	}
+ 
+ out_unlock:
+ 	mutex_unlock(&battmgr->lock);
+@@ -1196,7 +1219,8 @@ static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
+ 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+ 
+ 	return battmgr->variant == QCOM_BATTMGR_KPFE &&
+-	       psp == POWER_SUPPLY_PROP_VOLTAGE_NOW;
++	       (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW ||
++		psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT);
+ }
+ 
+ static const enum power_supply_property sc8280xp_usb_props[] = {
+@@ -1694,7 +1718,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 
+ 		property = le32_to_cpu(resp->intval.property);
+ 		if (battmgr->variant != QCOM_BATTMGR_KPFE ||
+-		    property != USB_VOLT_NOW) {
++		    property != battmgr->expected_usb_set_property) {
+ 			dev_warn(battmgr->dev,
+ 				 "unexpected USB property set response: %#x\n",
+ 				 property);
+-- 
+2.53.0

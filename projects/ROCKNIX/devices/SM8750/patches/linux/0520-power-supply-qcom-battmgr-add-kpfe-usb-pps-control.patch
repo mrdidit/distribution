@@ -1,0 +1,331 @@
+From fa8a31939750096b7b7fae8bf6d1b36bf571138d Mon Sep 17 00:00:00 2001
+From: mrdidit <26687854+mrdidit@users.noreply.github.com>
+Date: Fri, 14 Aug 2026 23:08:51 +0100
+Subject: [PATCH] power: supply: qcom_battmgr: add KPFE USB PPS control
+
+Scope the existing battery-online firmware extension to the KONKR Pocket
+FIT Elite root compatible. For this variant, read USB adapter type from
+firmware property 7 and expose PD PPS correctly.
+
+Add a synchronous property-1 voltage setter. Require an online PD-PPS
+input, accept only 5-11 V requests on the 20 mV PPS grid, and validate
+opcode 0x33 response length, property, and result. Other devices retain
+the existing read-only USB descriptor.
+
+Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 163 +++++++++++++++++++++++++---
+ 1 file changed, 147 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 2a1a4e5..8e087b6 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -8,6 +8,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+@@ -23,7 +24,7 @@ enum qcom_battmgr_variant {
+ 	QCOM_BATTMGR_SC8280XP,
+ 	QCOM_BATTMGR_SM8350,
+ 	QCOM_BATTMGR_SM8550,
+-	QCOM_BATTMGR_SM8750,
++	QCOM_BATTMGR_KPFE,
+ 	QCOM_BATTMGR_X1E80100,
+ };
+ 
+@@ -89,6 +90,10 @@ enum qcom_battmgr_variant {
+ #define USB_MOISTURE_DET_EN		8
+ #define USB_MOISTURE_DET_STS		9
+ 
++#define KPFE_PPS_VOLTAGE_MIN_UV		5000000
++#define KPFE_PPS_VOLTAGE_MAX_UV		11000000
++#define KPFE_PPS_VOLTAGE_STEP_UV	20000
++
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
+ #define WLS_ONLINE			0
+@@ -524,7 +529,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 		return -EAGAIN;
+ 
+ 	if (psp == POWER_SUPPLY_PROP_ONLINE &&
+-	    battmgr->variant != QCOM_BATTMGR_SM8750)
++	    battmgr->variant != QCOM_BATTMGR_KPFE)
+ 		return -EINVAL;
+ 
+ 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+@@ -536,7 +541,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 		return ret;
+ 
+ 	if (psp == POWER_SUPPLY_PROP_STATUS &&
+-	    battmgr->variant == QCOM_BATTMGR_SM8750) {
++	    battmgr->variant == QCOM_BATTMGR_KPFE) {
+ 		ret = qcom_battmgr_bat_sm8350_update(battmgr,
+ 						     POWER_SUPPLY_PROP_ONLINE);
+ 		if (ret < 0)
+@@ -545,7 +550,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		if (battmgr->variant == QCOM_BATTMGR_SM8750 &&
++		if (battmgr->variant == QCOM_BATTMGR_KPFE &&
+ 		    !battmgr->info.online)
+ 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		else
+@@ -786,7 +791,7 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+-		return battmgr->variant == QCOM_BATTMGR_SM8750;
++		return battmgr->variant == QCOM_BATTMGR_KPFE;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return 1;
+@@ -809,7 +814,7 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+-		if (battmgr->variant != QCOM_BATTMGR_SM8750)
++		if (battmgr->variant != QCOM_BATTMGR_KPFE)
+ 			return -EINVAL;
+ 
+ 		if (pval->intval != 0 && pval->intval != 1)
+@@ -976,7 +981,7 @@ static const struct power_supply_desc sm8550_bat_psy_desc = {
+ 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
+ };
+ 
+-static const enum power_supply_property sm8750_bat_props[] = {
++static const enum power_supply_property kpfe_bat_props[] = {
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_PRESENT,
+@@ -1003,11 +1008,11 @@ static const enum power_supply_property sm8750_bat_props[] = {
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ };
+ 
+-static const struct power_supply_desc sm8750_bat_psy_desc = {
++static const struct power_supply_desc kpfe_bat_psy_desc = {
+ 	.name = "battery",
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
+-	.properties = sm8750_bat_props,
+-	.num_properties = ARRAY_SIZE(sm8750_bat_props),
++	.properties = kpfe_bat_props,
++	.num_properties = ARRAY_SIZE(kpfe_bat_props),
+ 	.get_property = qcom_battmgr_bat_get_property,
+ 	.set_property = qcom_battmgr_bat_set_property,
+ 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
+@@ -1070,6 +1075,9 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
+ 		return -EINVAL;
+ 
+ 	prop = sm8350_usb_prop_map[psp];
++	if (battmgr->variant == QCOM_BATTMGR_KPFE &&
++	    psp == POWER_SUPPLY_PROP_USB_TYPE)
++		prop = USB_ADAP_TYPE;
+ 
+ 	mutex_lock(&battmgr->lock);
+ 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
+@@ -1125,6 +1133,72 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static int qcom_battmgr_usb_set_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 const union power_supply_propval *pval)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++	u32 voltage;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	if (battmgr->variant != QCOM_BATTMGR_KPFE ||
++	    psp != POWER_SUPPLY_PROP_VOLTAGE_NOW)
++		return -EINVAL;
++
++	voltage = pval->intval;
++	if (voltage < KPFE_PPS_VOLTAGE_MIN_UV ||
++	    voltage > KPFE_PPS_VOLTAGE_MAX_UV ||
++	    voltage % KPFE_PPS_VOLTAGE_STEP_UV)
++		return -EINVAL;
++
++	mutex_lock(&battmgr->lock);
++
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_USB_PROPERTY_GET,
++					    USB_ONLINE, 0);
++	if (ret)
++		goto out_unlock;
++	if (!battmgr->usb.online) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_USB_PROPERTY_GET,
++					    USB_ADAP_TYPE, 0);
++	if (ret)
++		goto out_unlock;
++	if (battmgr->usb.usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS) {
++		ret = -EOPNOTSUPP;
++		goto out_unlock;
++	}
++
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_USB_PROPERTY_SET,
++					    USB_VOLT_NOW, voltage);
++	if (!ret)
++		battmgr->usb.voltage_now = voltage;
++
++out_unlock:
++	mutex_unlock(&battmgr->lock);
++	if (!ret)
++		power_supply_changed(psy);
++
++	return ret;
++}
++
++static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
++					 enum power_supply_property psp)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	return battmgr->variant == QCOM_BATTMGR_KPFE &&
++	       psp == POWER_SUPPLY_PROP_VOLTAGE_NOW;
++}
++
+ static const enum power_supply_property sc8280xp_usb_props[] = {
+ 	POWER_SUPPLY_PROP_ONLINE,
+ };
+@@ -1175,6 +1249,26 @@ static const struct power_supply_desc sm8350_usb_psy_desc = {
+ 		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
+ };
+ 
++static const struct power_supply_desc kpfe_usb_psy_desc = {
++	.name = "qcom-battmgr-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = sm8350_usb_props,
++	.num_properties = ARRAY_SIZE(sm8350_usb_props),
++	.get_property = qcom_battmgr_usb_get_property,
++	.set_property = qcom_battmgr_usb_set_property,
++	.property_is_writeable = qcom_battmgr_usb_is_writeable,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_ACA)     |
++		     BIT(POWER_SUPPLY_USB_TYPE_C)       |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD)      |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS)  |
++		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
++};
++
+ static const u8 sm8350_wls_prop_map[] = {
+ 	[POWER_SUPPLY_PROP_ONLINE] = WLS_ONLINE,
+ 	[POWER_SUPPLY_PROP_VOLTAGE_NOW] = WLS_VOLT_NOW,
+@@ -1589,6 +1683,34 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_USB_PROPERTY_SET:
++		if (payload_len != sizeof(resp->intval)) {
++			dev_warn(battmgr->dev,
++				 "invalid payload length for USB property set: %zd\n",
++				 payload_len);
++			battmgr->error = -ENODATA;
++			break;
++		}
++
++		property = le32_to_cpu(resp->intval.property);
++		if (battmgr->variant != QCOM_BATTMGR_KPFE ||
++		    property != USB_VOLT_NOW) {
++			dev_warn(battmgr->dev,
++				 "unexpected USB property set response: %#x\n",
++				 property);
++			battmgr->error = -ENODATA;
++			break;
++		}
++
++		if (le32_to_cpu(resp->intval.result)) {
++			dev_warn(battmgr->dev,
++				 "USB property %#x set failed: %#x\n", property,
++				 le32_to_cpu(resp->intval.result));
++			battmgr->error = -EIO;
++		} else {
++			battmgr->error = 0;
++		}
++		break;
+ 	case BATTMGR_USB_PROPERTY_GET:
+ 		property = le32_to_cpu(resp->intval.property);
+ 		if (payload_len != sizeof(resp->intval)) {
+@@ -1623,6 +1745,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		case USB_TYPE:
++		case USB_ADAP_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		default:
+@@ -1726,7 +1849,6 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+-	{ .compatible = "qcom,sm8750-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8750 },
+ 	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
+ 	{}
+@@ -1737,6 +1859,7 @@ static char *qcom_battmgr_battery[] = { "battery" };
+ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			      const struct auxiliary_device_id *id)
+ {
++	const struct power_supply_desc *usb_psy_desc;
+ 	const struct power_supply_desc *psy_desc;
+ 	struct power_supply_config psy_cfg_supply = {};
+ 	struct power_supply_config psy_cfg = {};
+@@ -1768,6 +1891,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		battmgr->variant = (unsigned long)match->data;
+ 	else
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
++	if (of_machine_is_compatible("konkr,pocket-fit-elite"))
++		battmgr->variant = QCOM_BATTMGR_KPFE;
+ 
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+@@ -1801,19 +1926,25 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
+-		if (battmgr->variant == QCOM_BATTMGR_SM8750)
+-			psy_desc = &sm8750_bat_psy_desc;
+-		else if (battmgr->variant == QCOM_BATTMGR_SM8550)
++		if (battmgr->variant == QCOM_BATTMGR_KPFE) {
++			psy_desc = &kpfe_bat_psy_desc;
++			usb_psy_desc = &kpfe_usb_psy_desc;
++		} else if (battmgr->variant == QCOM_BATTMGR_SM8550) {
+ 			psy_desc = &sm8550_bat_psy_desc;
+-		else
++			usb_psy_desc = &sm8350_usb_psy_desc;
++		} else {
+ 			psy_desc = &sm8350_bat_psy_desc;
++			usb_psy_desc = &sm8350_usb_psy_desc;
++		}
+ 
+ 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
+ 		if (IS_ERR(battmgr->bat_psy))
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
+ 					     "failed to register battery power supply\n");
+ 
+-		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
++		battmgr->usb_psy =
++			devm_power_supply_register(dev, usb_psy_desc,
++						   &psy_cfg_supply);
+ 		if (IS_ERR(battmgr->usb_psy))
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
+ 					     "failed to register USB power supply\n");
+-- 
+2.53.0

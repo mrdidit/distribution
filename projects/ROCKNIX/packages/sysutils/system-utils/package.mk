@@ -9,6 +9,13 @@ PKG_URL=""
 PKG_LONGDESC="Hardware button support scripts."
 PKG_TOOLCHAIN="manual"
 
+make_target() {
+  ${CC} ${CFLAGS} -DROCKNIX_DISPATCH_CHARGING_MODE=1 \
+    -o charging_mode ${PKG_DIR}/sources/charging-helper-dispatch.c ${LDFLAGS}
+  ${CC} ${CFLAGS} -DROCKNIX_DISPATCH_KPFE_FAST_CHARGE=1 \
+    -o kpfe_fast_charge ${PKG_DIR}/sources/charging-helper-dispatch.c ${LDFLAGS}
+}
+
 makeinstall_target() {
 
   mkdir -p ${INSTALL}/usr/lib/autostart/common
@@ -23,6 +30,8 @@ makeinstall_target() {
   cp ${PKG_DIR}/sources/scripts/ledcontrol ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/analog_sticks_ledcontrol ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/battery_led_status ${INSTALL}/usr/bin
+  cp charging_mode ${INSTALL}/usr/bin
+  cp kpfe_fast_charge ${INSTALL}/usr/bin
   cp ${PKG_DIR}/sources/scripts/turbomode ${INSTALL}/usr/bin
   if [ -d "${PKG_DIR}/sources/devices/${DEVICE}" ]
   then
@@ -39,4 +48,3 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/config
   cp ${PKG_DIR}/sources/config/fancontrol.conf ${INSTALL}/usr/config/fancontrol.conf.sample
 }
-

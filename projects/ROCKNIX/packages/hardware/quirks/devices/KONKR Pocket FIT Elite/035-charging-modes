@@ -1,0 +1,20 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present ROCKNIX (https://github.com/ROCKNIX)
+
+. /etc/profile.d/001-functions
+
+CHARGING_MODE="/usr/lib/autostart/quirks/devices/KONKR Pocket FIT Elite/bin/charging_mode"
+
+if [ -z "$(get_setting battery.charging.mode)" ]; then
+  set_setting battery.charging.mode normal
+fi
+
+if [ -z "$(get_setting battery.charging.limit)" ]; then
+  set_setting battery.charging.limit 80
+fi
+
+# The monitor enforces limit hysteresis and also reapplies the selected policy
+# after the Qualcomm charger service restarts or the device resumes.
+"${CHARGING_MODE}" monitor &
