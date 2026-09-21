@@ -35,8 +35,8 @@ Signed-off-by: mrdidit <26687854+mrdidit@users.noreply.github.com>
  .../devicetree/bindings/vendor-prefixes.yaml  |    2 +
  drivers/power/supply/Kconfig                  |   13 +
  drivers/power/supply/Makefile                 |    1 +
- drivers/power/supply/kpfe_charger.c           | 1941 +++++++++++++++++++
- 5 files changed, 2001 insertions(+)
+ drivers/power/supply/kpfe_charger.c           | 2015 ++++++++++++++++++++
+ 5 files changed, 2075 insertions(+)
  create mode 100644 Documentation/devicetree/bindings/power/supply/konkr,pocket-fit-elite-charger.yaml
  create mode 100644 drivers/power/supply/kpfe_charger.c
 
@@ -141,10 +141,10 @@ index 6cdeceb..857cee7 100644
  obj-$(CONFIG_CHARGER_SMB347)	+= smb347-charger.o
 diff --git a/drivers/power/supply/kpfe_charger.c b/drivers/power/supply/kpfe_charger.c
 new file mode 100644
-index 0000000..1da871a
+index 0000000..dbb0605
 --- /dev/null
 +++ b/drivers/power/supply/kpfe_charger.c
-@@ -0,0 +1,1941 @@
+@@ -0,0 +1,2015 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * KONKR Pocket FIT Elite dual-HL7139 charging coordinator
@@ -327,6 +327,8 @@ index 0000000..1da871a
 +	bool suspended;
 +	bool handoff_active;
 +	bool normal_restore_pending;
++	bool error_handled;
++	char last_fault[768];
 +	bool awake;
 +};
 +
@@ -1239,6 +1241,15 @@ index 0000000..1da871a
 +		if (master_ibus < 0 || slave_ibus < 0 ||
 +		    master_ibus + slave_ibus >
 +					limits->target_pump_current_ua) {
++			scnprintf(charger->last_fault, sizeof(charger->last_fault),
++				  "reason=initial-combined-pump-current profile=%s state=%s error=%d master_ibus_ua=%d slave_ibus_ua=%d total_ibus_ua=%d target_ibus_ua=%d requested_voltage_uv=%d master_vbat_uv=%d slave_vbat_uv=%d",
++				  kpfe_get_profile_name(charger->profile),
++				  kpfe_state_names[charger->state], -ERANGE,
++				  master_ibus, slave_ibus,
++				  master_ibus + slave_ibus,
++				  limits->target_pump_current_ua,
++				  charger->requested_voltage_uv,
++				  master_vbat, slave_vbat);
 +			dev_err(charger->dev,
 +				"guard initial-combined-pump-current: profile=%s master_ua=%d slave_ua=%d total_ua=%d min_ua=0 max_ua=%d\n",
 +				kpfe_get_profile_name(charger->profile),
@@ -1378,12 +1389,29 @@ index 0000000..1da871a
 +	if (total_ibus > limits->trip_pump_current_ua ||
 +	    battery_current > limits->trip_battery_current_ua ||
 +	    input_power_uw > limits->trip_power_uw) {
++		scnprintf(charger->last_fault, sizeof(charger->last_fault),
++			  "reason=hard-trip profile=%s state=%s error=%d input_power_uw=%lld target_power_uw=%d max_power_uw=%d master_ibus_ua=%d slave_ibus_ua=%d total_ibus_ua=%d target_ibus_ua=%d max_ibus_ua=%d battery_current_ua=%d target_battery_ua=%d max_battery_ua=%d requested_voltage_uv=%d master_vbus_uv=%d master_vbat_uv=%d slave_vbat_uv=%d",
++			  kpfe_get_profile_name(charger->profile),
++			  kpfe_state_names[charger->state], -ERANGE,
++			  input_power_uw, limits->target_power_uw,
++			  limits->trip_power_uw, master_ibus, slave_ibus,
++			  total_ibus, limits->target_pump_current_ua,
++			  limits->trip_pump_current_ua, battery_current,
++			  limits->target_battery_current_ua,
++			  limits->trip_battery_current_ua,
++			  charger->requested_voltage_uv, master_vbus,
++			  master_battery_voltage, slave_battery_voltage);
 +		dev_err(charger->dev,
-+			"guard hard-trip: profile=%s input_power_uw=%lld max_power_uw=%d total_ibus_ua=%d max_ibus_ua=%d battery_current_ua=%d max_battery_ua=%d master_vbus_uv=%d\n",
++			"guard hard-trip: profile=%s input_power_uw=%lld target_power_uw=%d max_power_uw=%d master_ibus_ua=%d slave_ibus_ua=%d total_ibus_ua=%d target_ibus_ua=%d max_ibus_ua=%d battery_current_ua=%d target_battery_ua=%d max_battery_ua=%d requested_voltage_uv=%d master_vbus_uv=%d master_vbat_uv=%d slave_vbat_uv=%d\n",
 +			kpfe_get_profile_name(charger->profile), input_power_uw,
-+			limits->trip_power_uw, total_ibus,
++			limits->target_power_uw, limits->trip_power_uw,
++			master_ibus, slave_ibus, total_ibus,
++			limits->target_pump_current_ua,
 +			limits->trip_pump_current_ua, battery_current,
-+			limits->trip_battery_current_ua, master_vbus);
++			limits->target_battery_current_ua,
++			limits->trip_battery_current_ua,
++			charger->requested_voltage_uv, master_vbus,
++			master_battery_voltage, slave_battery_voltage);
 +		return -ERANGE;
 +	}
 +
@@ -1442,12 +1470,19 @@ index 0000000..1da871a
 +
 +static void kpfe_enter_error(struct kpfe_charger *charger, int error)
 +{
++	if (!charger->last_fault[0])
++		scnprintf(charger->last_fault, sizeof(charger->last_fault),
++			  "reason=unclassified profile=%s state=%s error=%d requested_voltage_uv=%d",
++			  kpfe_get_profile_name(charger->profile),
++			  kpfe_state_names[charger->state], error,
++			  charger->requested_voltage_uv);
 +	dev_err(charger->dev, "charging state %s failed: %d\n",
 +		kpfe_state_names[charger->state], error);
 +	charger->last_error = error;
 +	charger->enabled = false;
 +	charger->profile = KPFE_PROFILE_NORMAL;
 +	charger->state = KPFE_STATE_ERROR;
++	charger->error_handled = false;
 +	kpfe_schedule(charger, 0);
 +}
 +
@@ -1590,23 +1625,44 @@ index 0000000..1da871a
 +		break;
 +	case KPFE_STATE_PUMP:
 +		ret = kpfe_regulate(charger, &endpoint);
-+		if (ret < 0)
-+			kpfe_enter_error(charger, ret);
-+		else if (ret > 0)
++		if (ret < 0) {
++			/*
++			 * A cable removal can race the final PPS write after the
++			 * eligibility check.  Classify that expected I/O failure as
++			 * cable removal only when a fresh ONLINE read confirms it.
++			 */
++			if (!kpfe_get_property(charger->usb,
++					       POWER_SUPPLY_PROP_ONLINE,
++					       &usb_online) &&
++			    !usb_online) {
++				endpoint = (struct kpfe_endpoint) {
++					.reason = KPFE_END_CABLE_REMOVED,
++					.usb_online = usb_online,
++				};
++				kpfe_end_manual_session(charger, &endpoint);
++			} else {
++				kpfe_enter_error(charger, ret);
++			}
++		} else if (ret > 0)
 +			kpfe_end_manual_session(charger, &endpoint);
 +		else
 +			kpfe_schedule(charger, KPFE_POLL_MS);
 +		break;
 +	case KPFE_STATE_ERROR:
++		if (charger->error_handled && !charger->normal_restore_pending)
++			break;
 +		ret = kpfe_restore_normal(charger);
 +		if (ret)
 +			dev_err(charger->dev,
 +				"rollback failed after error %d: %d\n",
 +				charger->last_error, ret);
 +
-+		dev_err(charger->dev,
-+			"latched disabled after error %d; manual re-enable required\n",
-+			charger->last_error);
++		if (!charger->error_handled) {
++			dev_err(charger->dev,
++				"latched disabled after error %d; manual re-enable required\n",
++				charger->last_error);
++			charger->error_handled = true;
++		}
 +
 +		if (ret || charger->normal_restore_pending) {
 +			kpfe_set_awake(charger, ret != 0);
@@ -1708,6 +1764,8 @@ index 0000000..1da871a
 +
 +		profile = kpfe_get_profile_name(charger->profile);
 +		WRITE_ONCE(charger->last_end_reason, KPFE_END_NONE);
++		charger->last_fault[0] = '\0';
++		charger->error_handled = false;
 +		charger->enabled = true;
 +		charger->last_error = 0;
 +		charger->state = KPFE_STATE_IDLE;
@@ -1865,6 +1923,21 @@ index 0000000..1da871a
 +}
 +static DEVICE_ATTR_RO(last_error);
 +
++static ssize_t last_fault_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct kpfe_charger *charger = dev_get_drvdata(dev);
++	ssize_t ret;
++
++	mutex_lock(&charger->lock);
++	ret = sysfs_emit(buf, "%s\n",
++			 charger->last_fault[0] ? charger->last_fault : "none");
++	mutex_unlock(&charger->lock);
++
++	return ret;
++}
++static DEVICE_ATTR_RO(last_fault);
++
 +static ssize_t requested_voltage_uv_show(struct device *dev,
 +					 struct device_attribute *attr,
 +					 char *buf)
@@ -1882,6 +1955,7 @@ index 0000000..1da871a
 +	&dev_attr_state.attr,
 +	&dev_attr_last_end_reason.attr,
 +	&dev_attr_last_error.attr,
++	&dev_attr_last_fault.attr,
 +	&dev_attr_requested_voltage_uv.attr,
 +	NULL,
 +};

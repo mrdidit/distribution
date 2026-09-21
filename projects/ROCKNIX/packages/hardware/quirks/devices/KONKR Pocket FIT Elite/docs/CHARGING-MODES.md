@@ -109,6 +109,15 @@ for coordinator, pump, property-read, or rollback errors; such a fault need not
 produce a graceful endpoint reason. Interpret both alongside `enabled`,
 `profile`, and `state`.
 
+The read-only coordinator `last_fault` attribute preserves the detailed first
+fault snapshot after a failed Slow or Fast session. It reports `none` until a
+fault occurs, remains available after rollback, and is cleared only when a new
+manual profile is accepted or the driver is reloaded. Hard-trip snapshots
+include the profile, state, power and current targets and limits, separate pump
+currents, requested PPS voltage, and pump-local VBUS/VBAT readings. This avoids
+losing the evidence when userspace observes the failure after the coordinator
+has already restored Normal charging.
+
 Reason-specific kernel messages also preserve the values that triggered each
 endpoint. This telemetry is behavior-neutral: it does not change eligibility,
 charging limits, safety thresholds, polling, rollback, or session-clearing
